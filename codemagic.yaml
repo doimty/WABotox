@@ -46,16 +46,22 @@ workflows:
         script: |
           set -euo pipefail
           deb=$(ls packages/*.deb | head -1)
-          dpkg-deb -c "$deb"
-          test "$(dpkg-deb -f "$deb" Architecture)" = "iphoneos-arm64e"
-          if dpkg-deb -c "$deb" | grep -q '\./var/jb/'; then echo "rootless layout"; exit 1; fi
-          dpkg-deb -c "$deb" | grep -q '\./Library/MobileSubstrate/DynamicLibraries/WABotox.dylib$'
+          echo "deb: $deb"
+          dpkg-deb -f "$deb"
+          dpkg-deb -c "$deb" | tee /tmp/list
+          arch=$(dpkg-deb -f "$deb" Architecture)
+          [ "$arch" = "iphoneos-arm64e" ] || { echo "FAIL: Architecture=$arch"; exit 1; }
+          if grep -q 'var/jb/' /tmp/list; then echo "FAIL: rootless /var/jb layout"; exit 1; fi
+          grep -Eq '(^|[ .])/?Library/MobileSubstrate/DynamicLibraries/WABotox\.dylib$' /tmp/list \
+            || { echo "FAIL: dylib not at /Library/MobileSubstrate/DynamicLibraries"; exit 1; }
           rm -rf /tmp/x && mkdir -p /tmp/x && dpkg-deb -x "$deb" /tmp/x
           d=/tmp/x/Library/MobileSubstrate/DynamicLibraries/WABotox.dylib
-          lipo -archs "$d" | tee /tmp/archs
-          grep -qw arm64e /tmp/archs && grep -qw arm64 /tmp/archs
-          if nm -u "$d" | grep -q '_objc_copyClassNamesForImage\|_objc_getClassList'; then echo "forbidden class enumeration"; exit 1; fi
+          archs=$(lipo -archs "$d"); echo "slices: $archs"
+          case " $archs " in *" arm64e "*) ;; *) echo "FAIL: no arm64e"; exit 1;; esac
+          case " $archs " in *" arm64 "*) ;; *) echo "FAIL: no arm64"; exit 1;; esac
+          if nm -u "$d" | grep -q '_objc_copyClassNamesForImage\|_objc_getClassList'; then echo "FAIL: forbidden class enumeration"; exit 1; fi
           shasum -a 256 "$deb"
+          echo "OK: roothide package verified"
     artifacts:
       - packages/*.deb
       - build.log
