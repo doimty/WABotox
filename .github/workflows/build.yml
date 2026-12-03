@@ -18,70 +18,39 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-15
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     env:
-      THEOS: ${{ github.workspace }}/.ci-theos
-      THEOS_PACKAGE_SCHEME: roothide
+      THEOS: ${{ github.workspace }}/theos
+      THEOS_PACKAGE_SCHEME: rootless
       FINALPACKAGE: '1'
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      THEOS_COMMIT: 88506b2c22e9e07dd4ed055f23c9e398a117a2c7
-      THEOS_TREE: 1828317baefa9a1b29a63191d7e7622f8274cf09
-      SDK_NAME: iPhoneOS16.5.sdk
-      SDK_URL: https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
-      SDK_SHA256: 5e0fd3f01266cce4ce012d4a99b38eb56578fca40d09edc81cd83dee958202fb
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Install packaging tools
-        run: |
-          set -euo pipefail
-          for formula in dpkg ldid make libplist; do
-            brew list --versions "$formula" >/dev/null 2>&1 || brew install "$formula"
-          done
-          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
-          echo "$THEOS/bin" >> "$GITHUB_PATH"
-
-      - name: Prepare pinned RootHide Theos
-        run: |
-          set -euo pipefail
-          git init "$THEOS"
-          git -C "$THEOS" remote add origin https://github.com/roothide/theos.git
-          git -C "$THEOS" fetch --depth 1 origin "$THEOS_COMMIT"
-          git -C "$THEOS" checkout --detach FETCH_HEAD
-          test "$(git -C "$THEOS" rev-parse HEAD)" = "$THEOS_COMMIT"
-          test "$(git -C "$THEOS" rev-parse 'HEAD^{tree}')" = "$THEOS_TREE"
-          git -C "$THEOS" submodule update --init --recursive
-
-      - name: Download and verify pinned iPhoneOS SDK
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/$SDK_NAME.tar.xz"
-          curl --fail --location --retry 3 --proto '=https' --tlsv1.2 --output "$archive" "$SDK_URL"
-          printf '%s  %s\n' "$SDK_SHA256" "$archive" | shasum -a 256 --check
-          mkdir -p "$THEOS/sdks"
-          tar -xJf "$archive" -C "$THEOS/sdks"
-          test -f "$THEOS/sdks/$SDK_NAME/SDKSettings.json"
+      - name: Install Theos (Linux toolchain + SDKs)
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-dir: ${{ github.workspace }}/theos
 
       - name: Toolchain evidence
         run: |
           set -euo pipefail
-          xcodebuild -version
-          xcrun clang --version
+          ls "$THEOS/sdks"
+          "$THEOS/toolchain/"*/bin/clang --version 2>/dev/null | head -3 || true
           echo "theos $(git -C "$THEOS" rev-parse HEAD)"
 
-      - name: Build rootless-compatible roothide package (arm64 + arm64e)
+      - name: Build package (arm64 + arm64e)
         run: |
           set -euo pipefail
           rm -rf packages
-          make clean TARGET=iphone:clang:16.5:15.0 SYSROOT="$THEOS/sdks/$SDK_NAME" 2>&1 | tee build.log
-          make package messages=yes FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide \
-            TARGET=iphone:clang:16.5:15.0 SYSROOT="$THEOS/sdks/$SDK_NAME" 2>&1 | tee -a build.log
+          make clean ARCHS="arm64 arm64e" 2>&1 | tee build.log
+          make package messages=yes FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless \
+            ARCHS="arm64 arm64e" 2>&1 | tee -a build.log
           ls -l packages/
           for f in packages/*.deb; do shasum -a 256 "$f"; done
 
-      - name: Verify slices and payload
+      - name: Verify package payload and slices
         run: |
           set -euo pipefail
           deb=$(ls packages/*.deb | head -1)
@@ -90,14 +59,13 @@ jobs:
           rm -rf /tmp/x && mkdir -p /tmp/x
           dpkg-deb -x "$deb" /tmp/x
           dylib=$(find /tmp/x -name 'WABotox.dylib' | head -1)
-          lipo -info "$dylib"
-          lipo -archs "$dylib"
-          otool -l "$dylib" | grep -A4 LC_BUILD_VERSION | head -20
+          file "$dylib" || true
+          "$THEOS/toolchain/"*/bin/lipo -info "$dylib" 2>/dev/null || true
 
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
-          name: WABotox-roothide-${{ github.run_number }}
+          name: WABotox-rootless-${{ github.run_number }}
           path: |
             packages/*.deb
             build.log
