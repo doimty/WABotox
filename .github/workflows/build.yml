@@ -1,0 +1,40 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  package:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          set -euo pipefail
+          brew install ldid xz
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p "$HOME/theos/sdks"
+          ln -sfn "$SDK" "$HOME/theos/sdks/$(basename "$SDK")"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          echo "Using SDK $SDK"
+
+      - name: Build rootless package
+        run: |
+          set -euo pipefail
+          make clean package \
+            THEOS_PACKAGE_SCHEME=rootless \
+            FINALPACKAGE=1 \
+            DEBUG=0 \
+            ARCHS="arm64 arm64e"
+          ls -l packages/
+          for f in packages/*.deb; do echo "$f"; shasum -a 256 "$f"; done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WABotox-rootless-${{ github.run_number }}
+          path: packages/*.deb
+          if-no-files-found: error
