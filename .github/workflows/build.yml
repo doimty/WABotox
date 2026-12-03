@@ -40,13 +40,16 @@ jobs:
           "$THEOS/toolchain/"*/bin/clang --version 2>/dev/null | head -3 || true
           echo "theos $(git -C "$THEOS" rev-parse HEAD)"
 
-      - name: Build package (arm64 + arm64e)
+      # arm64 only on purpose: the Linux toolchain builds arm64e objects with ABI v1 and ld
+      # reports "incompatible arm64e ABI compiler". An arm64 dylib loads fine in an arm64e
+      # process on A15, a mixed-ABI arm64e slice is a crash source.
+      - name: Build package (arm64)
         run: |
           set -euo pipefail
           rm -rf packages
-          make clean ARCHS="arm64 arm64e" 2>&1 | tee build.log
+          make clean ARCHS="arm64" 2>&1 | tee build.log
           make package messages=yes FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless \
-            ARCHS="arm64 arm64e" 2>&1 | tee -a build.log
+            ARCHS="arm64" 2>&1 | tee -a build.log
           ls -l packages/
           for f in packages/*.deb; do shasum -a 256 "$f"; done
 
