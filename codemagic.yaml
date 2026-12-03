@@ -1,0 +1,61 @@
+workflows:
+  wabotox-roothide:
+    name: WABotox roothide
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+      vars:
+        THEOS: /Users/builder/theos
+        THEOS_PACKAGE_SCHEME: roothide
+        FINALPACKAGE: "1"
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        THEOS_COMMIT: 88506b2c22e9e07dd4ed055f23c9e398a117a2c7
+        SDK_NAME: iPhoneOS16.5.sdk
+        SDK_URL: https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+        SDK_SHA256: 5e0fd3f01266cce4ce012d4a99b38eb56578fca40d09edc81cd83dee958202fb
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+    scripts:
+      - name: Tools
+        script: |
+          set -euo pipefail
+          for f in dpkg ldid make; do brew list --versions "$f" >/dev/null 2>&1 || brew install "$f"; done
+      - name: roothide Theos + SDK
+        script: |
+          set -euo pipefail
+          git init "$THEOS"
+          git -C "$THEOS" remote add origin https://github.com/roothide/theos.git
+          git -C "$THEOS" fetch --depth 1 origin "$THEOS_COMMIT"
+          git -C "$THEOS" checkout --detach FETCH_HEAD
+          git -C "$THEOS" submodule update --init --recursive
+          curl -fL --retry 3 -o /tmp/sdk.tar.xz "$SDK_URL"
+          echo "$SDK_SHA256  /tmp/sdk.tar.xz" | shasum -a 256 -c
+          mkdir -p "$THEOS/sdks" && tar -xJf /tmp/sdk.tar.xz -C "$THEOS/sdks"
+      - name: Build (arm64 + arm64e)
+        script: |
+          set -euo pipefail
+          export PATH="$(brew --prefix make)/libexec/gnubin:$THEOS/bin:$PATH"
+          rm -rf packages
+          make package messages=yes FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide \
+            TARGET=iphone:clang:16.5:15.0 SYSROOT="$THEOS/sdks/$SDK_NAME" 2>&1 | tee build.log
+      - name: Verify roothide payload
+        script: |
+          set -euo pipefail
+          deb=$(ls packages/*.deb | head -1)
+          dpkg-deb -c "$deb"
+          test "$(dpkg-deb -f "$deb" Architecture)" = "iphoneos-arm64e"
+          ! dpkg-deb -c "$deb" | grep -q '\./var/jb/'
+          dpkg-deb -c "$deb" | grep -q '\./Library/MobileSubstrate/DynamicLibraries/WABotox.dylib$'
+          rm -rf /tmp/x && mkdir -p /tmp/x && dpkg-deb -x "$deb" /tmp/x
+          d=/tmp/x/Library/MobileSubstrate/DynamicLibraries/WABotox.dylib
+          lipo -archs "$d" | tee /tmp/archs
+          grep -qw arm64e /tmp/archs && grep -qw arm64 /tmp/archs
+          ! nm -u "$d" | grep -q '_objc_copyClassNamesForImage\|_objc_getClassList'
+          shasum -a 256 "$deb"
+    artifacts:
+      - packages/*.deb
+      - build.log

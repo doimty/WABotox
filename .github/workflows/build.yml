@@ -1,8 +1,7 @@
 name: build
 
+# Primary builds run on Codemagic (codemagic.yaml). This workflow is manual-only.
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
 
 permissions:
