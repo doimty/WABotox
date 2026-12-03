@@ -17,6 +17,7 @@
 #import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <mach-o/getsect.h>
 #import <sys/sysctl.h>
 #import <sys/utsname.h>
 #import <dlfcn.h>
@@ -34,7 +35,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.1.1"
+#define WAB_TWEAK_VERSION "1.1.2"
 #endif
 
 #ifndef WAB_VERSION
@@ -480,8 +481,10 @@ static Method WABFindMethod(Class cls, SEL sel, Class *owner) {
 	return NULL;
 }
 
+static Class WABSafeClassNamed(const char *name);
+
 static BOOL WABSwap(const char *className, const char *selName, BOOL allowResolve, id (^make)(IMP orig, SEL sel)) {
-	Class cls = objc_getClass(className);
+	Class cls = WABSafeClassNamed(className);
 	if (!cls) return NO;
 	SEL sel = sel_registerName(selName);
 	Method m = WABFindMethod(cls, sel, NULL);
@@ -563,10 +566,7 @@ static const char *const kWABReportingClasses[] = {
 	"UserAgent", "ClientPayload", "ClientInfo", "DeviceInfo", "AppInfo",
 };
 
-// objc_getClassList() realizes every class in the process. During dyld initializers that runs
-// WhatsApp's Swift singleton metadata before the app is ready and lands on a null function
-// pointer (SIGSEGV at pc=0). Enumerate per image instead: objc_copyClassNamesForImage only
-// returns names, and class_copyMethodList reads the method list without forcing realization.
+// Inspects one class that is already realised. See WABSweepAppImages for how classes are chosen.
 static void WABSweepClass(Class cls) {
 	const char *clsName = class_getName(cls);
 	BOOL reportingClass = WABNameMatchesAny(clsName, kWABReportingClasses,
@@ -603,26 +603,138 @@ static void WABSweepClass(Class cls) {
 	free(methods);
 }
 
+// 1.1.1 still crashed (WABotox+0x81ac -> objc_getClass -> look_up_class -> Swift metadata
+// initialisation -> pc=0). objc_getClass() on a name REALISES that class, and for a Swift class
+// realisation runs its metadata initialiser. WhatsApp ships Swift classes that are never touched on
+// an old iOS because their superclass / field types come from frameworks or symbols that only exist
+// on newer iOS (weak imports resolve to NULL there). Realising one of those by name jumps to NULL.
+// Doing it 2 s after launch instead of during dyld init did not change that.
+//
+// 1.1.2 reads each app image's __objc_classlist directly and never asks the runtime to realise a
+// class it has not realised itself:
+//   - an already-realised class (RW_REALIZED) is safe to inspect, Swift or not;
+//   - an unrealised pure Objective-C class is safe to realise (no Swift metadata involved);
+//   - an unrealised Swift class (FAST_IS_SWIFT_LEGACY / FAST_IS_SWIFT_STABLE) is skipped. Later
+//     sweeps pick it up once the app has realised it on its own.
+#define WAB_FAST_IS_SWIFT_MASK 0x3UL
+#define WAB_FAST_DATA_MASK 0x00007ffffffffff8UL
+#define WAB_RW_REALIZED (1U << 31)
+
+typedef struct {
+	uintptr_t isa, superclass, cache, mask, bits;
+} WABRawClass;
+
+static uintptr_t WABStripPtr(uintptr_t p) {
+#if __has_feature(ptrauth_calls)
+	return (uintptr_t)ptrauth_strip((void *)p, ptrauth_key_asda);
+#else
+	return p;
+#endif
+}
+
+// 1 = safe to hand to the runtime, 0 = leave alone.
+static int WABRawClassIsSafe(const WABRawClass *raw, int *outSwift) {
+	if (!raw) return 0;
+	uintptr_t bits = raw->bits;
+	int isSwift = (bits & WAB_FAST_IS_SWIFT_MASK) != 0;
+	if (outSwift) *outSwift = isSwift;
+	uintptr_t data = WABStripPtr(bits) & WAB_FAST_DATA_MASK;
+	if (!data) return 0;
+	uint32_t flags = *(const volatile uint32_t *)data;
+	if (flags & WAB_RW_REALIZED) return 1;   // the runtime already did it; nothing will be initialised
+	return isSwift ? 0 : 1;
+}
+
+static const WABRawClass *const *WABClassListForImage(const struct mach_header *mh, size_t *count) {
+	unsigned long size = 0;
+	const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+	uint8_t *p = getsectiondata(mh64, "__DATA_CONST", "__objc_classlist", &size);
+	if (!p) p = getsectiondata(mh64, "__DATA", "__objc_classlist", &size);
+	if (!p) p = getsectiondata(mh64, "__DATA_DIRTY", "__objc_classlist", &size);
+	*count = p ? size / sizeof(void *) : 0;
+	return (const WABRawClass *const *)p;
+}
+
+// Returns the class only when it is realised (or was safely realised here), otherwise Nil.
+// Never realises a Swift class.
+static Class WABUsableClass(const WABRawClass *raw, int *outSwift) {
+	if (!WABRawClassIsSafe(raw, outSwift)) return Nil;
+	uintptr_t data = WABStripPtr(raw->bits) & WAB_FAST_DATA_MASK;
+	uint32_t flags = *(const volatile uint32_t *)data;
+	if (flags & WAB_RW_REALIZED) return (__bridge Class)(void *)raw;
+	// Unrealised plain Objective-C class: class_getName / class_copyMethodList need it realised.
+	// Realising Objective-C runs no Swift metadata code and no +initialize.
+	const char *name = (const char *)WABStripPtr(*(const uintptr_t *)(data + 24));
+	if (!name) return Nil;
+	Class cls = objc_getClass(name);
+	return ((__bridge void *)cls == (void *)raw) ? cls : Nil;
+}
+
 static void WABSweepAppImages(void) {
 	if (!gBundleDirLen) return;
 	uint32_t images = _dyld_image_count();
-	int swept = 0;
+	int swept = 0, objcClasses = 0, swiftSeen = 0, swiftSkipped = 0;
 	for (uint32_t i = 0; i < images; i++) {
 		const char *path = _dyld_get_image_name(i);
-		if (!path) continue;
+		const struct mach_header *mh = _dyld_get_image_header(i);
+		if (!path || !mh) continue;
 		const char *norm = WABNormPath(path);
 		if (strncmp(norm, gBundleDir, gBundleDirLen) != 0 || norm[gBundleDirLen] != '/') continue;
-		unsigned int count = 0;
-		const char **names = objc_copyClassNamesForImage(path, &count);
-		if (!names) continue;
-		for (unsigned int k = 0; k < count; k++) {
-			Class cls = objc_getClass(names[k]);
-			if (cls) WABSweepClass(cls);
+		size_t count = 0;
+		const WABRawClass *const *list = WABClassListForImage(mh, &count);
+		for (size_t k = 0; k < count; k++) {
+			const WABRawClass *raw = (const WABRawClass *)WABStripPtr((uintptr_t)list[k]);
+			if (!raw) continue;
+			int isSwift = 0;
+			Class cls = WABUsableClass(raw, &isSwift);
+			if (isSwift) swiftSeen++;
+			if (!cls) { if (isSwift) swiftSkipped++; continue; }
+			if (!isSwift) objcClasses++;
+			WABSweepClass(cls);
 		}
-		free(names);
 		swept++;
 	}
-	WABLog("image sweep: %d images, %d hooks installed", swept, atomic_load(&gHookInstallCount));
+	WABLog("image sweep: %d images, %d objc classes, %d swift (%d unrealised skipped), %d hooks installed",
+	       swept, objcClasses, swiftSeen, swiftSkipped, atomic_load(&gHookInstallCount));
+}
+
+// The explicit hooks below name their classes. Resolve those names through the same classlist
+// instead of objc_getClass(), so a name that happens to be an unrealised Swift class is skipped
+// rather than initialised.
+static Class WABSafeClassNamed(const char *name) {
+	// Classes outside the app bundle (UIKit, WebKit) are system Objective-C classes.
+	if (strncmp(name, "UI", 2) == 0 || strncmp(name, "WK", 2) == 0 || strncmp(name, "NS", 2) == 0)
+		return objc_getClass(name);
+	if (!gBundleDirLen) return Nil;
+	uint32_t images = _dyld_image_count();
+	for (uint32_t i = 0; i < images; i++) {
+		const char *path = _dyld_get_image_name(i);
+		const struct mach_header *mh = _dyld_get_image_header(i);
+		if (!path || !mh) continue;
+		const char *norm = WABNormPath(path);
+		if (strncmp(norm, gBundleDir, gBundleDirLen) != 0 || norm[gBundleDirLen] != '/') continue;
+		size_t count = 0;
+		const WABRawClass *const *list = WABClassListForImage(mh, &count);
+		for (size_t k = 0; k < count; k++) {
+			const WABRawClass *raw = (const WABRawClass *)WABStripPtr((uintptr_t)list[k]);
+			if (!raw) continue;
+			uintptr_t data = WABStripPtr(raw->bits) & WAB_FAST_DATA_MASK;
+			if (!data) continue;
+			uint32_t flags = *(const volatile uint32_t *)data;
+			const char *clsName = NULL;
+			if (flags & WAB_RW_REALIZED) {
+				clsName = class_getName((__bridge Class)(void *)raw);
+			} else {
+				// class_ro_t: flags, instanceStart, instanceSize, reserved, ivarLayout, name
+				clsName = (const char *)WABStripPtr(*(const uintptr_t *)(data + 24));
+			}
+			if (!clsName || strcmp(clsName, name) != 0) continue;
+			Class usable = WABUsableClass(raw, NULL);
+			if (!usable) WABLog("explicit hook skipped (unrealised swift class): %s", name);
+			return usable;
+		}
+	}
+	return Nil;
 }
 
 static void WABInstallExpiryHooks(void) {
@@ -722,7 +834,7 @@ static WABGenericFn orig_METADeviceAppearsJailbroken;
 static WABGenericFn orig_WAJailbreakFastCheck;
 
 static char WABReturnType(const char *className, const char *selName) {
-	Class cls = objc_getClass(className);
+	Class cls = WABSafeClassNamed(className);
 	Method m = cls ? WABFindMethod(cls, sel_registerName(selName), NULL) : NULL;
 	if (!m) return 0;
 	char buf[8] = {0};
@@ -736,7 +848,7 @@ static void WABInstallJailbreakHooks(void) {
 	// Daily telemetry flag (a double in this build).
 	if (WABReturnType("WamEventDaily", "iphone_jailbroken") == 'd')
 		WABSwap("WamEventDaily", "iphone_jailbroken", NO, ^id(IMP orig, SEL sel) { return ^double(id self) { return 0; }; });
-	Class daily = objc_getClass("WamEventDaily");
+	Class daily = WABSafeClassNamed("WamEventDaily");
 	Method setter = daily ? WABFindMethod(daily, sel_registerName("setIphone_jailbroken:"), NULL) : NULL;
 	if (setter) {
 		char *arg = method_copyArgumentType(setter, 2);

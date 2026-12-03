@@ -1,7 +1,7 @@
 Package: com.0xkuj.wabotox
 Name: WABotox
-Version: 1.1.1
-Architecture: iphoneos-arm
+Version: 1.1.2
+Architecture: iphoneos-arm64e
 Description: Makes WhatsApp and WhatsApp Business see and report a newer iOS version, and disables the expired-build lockout and the iOS-deprecation nag.
 Maintainer: 0xkuj
 Author: 0xkuj, doimty

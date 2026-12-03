@@ -24,6 +24,25 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
+## 1.1.2
+
+1.1.1 still crashed, two seconds after launch: `WABotox+0x81ac → objc_getClass → look_up_class →
+Swift metadata initialisation → EXC_BAD_ACCESS (pc=0)`. Moving the sweep out of dyld init did not
+help, because `objc_getClass(name)` still **realises** the class, and realising a Swift class runs
+its metadata initialiser. WhatsApp contains Swift classes the app itself never touches on an old
+iOS, because their superclass or field types live in symbols that only exist on newer iOS (weak
+imports are NULL there). Realising one of those jumps to address 0.
+
+1.1.2 reads `__objc_classlist` of each app image directly and never makes the runtime realise a
+Swift class: already-realised classes are inspected, unrealised plain Objective-C classes are
+realised (no Swift code runs), unrealised Swift classes are skipped until the app realises them
+itself. The explicit hooks resolve their class names the same way. CI fails if the dylib links
+`objc_copyClassNamesForImage` or `objc_getClassList`.
+
+Packaging is back to the native **roothide** format: built on `macos-15` with pinned roothide Theos,
+`arm64 + arm64e`, `Architecture: iphoneos-arm64e`, payload at `/Library/MobileSubstrate/...`
+(no `/var/jb`). CI verifies all of that before uploading.
+
 ## 1.1.1
 
 1.1.0 called `objc_getClassList()` from `%ctor`. That realises every class in the process while
