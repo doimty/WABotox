@@ -34,7 +34,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.1.0"
+#define WAB_TWEAK_VERSION "1.1.1"
 #endif
 
 #ifndef WAB_VERSION
@@ -563,54 +563,66 @@ static const char *const kWABReportingClasses[] = {
 	"UserAgent", "ClientPayload", "ClientInfo", "DeviceInfo", "AppInfo",
 };
 
-static void WABSweepExpiryAndReporting(void) {
-	int count = objc_getClassList(NULL, 0);
-	if (count <= 0) {
-		WABLog("sweep: no classes");
-		return;
-	}
-	Class *list = (Class *)malloc(sizeof(Class) * (size_t)count);
-	if (!list) return;
-	count = objc_getClassList(list, count);
+// objc_getClassList() realizes every class in the process. During dyld initializers that runs
+// WhatsApp's Swift singleton metadata before the app is ready and lands on a null function
+// pointer (SIGSEGV at pc=0). Enumerate per image instead: objc_copyClassNamesForImage only
+// returns names, and class_copyMethodList reads the method list without forcing realization.
+static void WABSweepClass(Class cls) {
+	const char *clsName = class_getName(cls);
+	BOOL reportingClass = WABNameMatchesAny(clsName, kWABReportingClasses,
+	                                         sizeof(kWABReportingClasses) / sizeof(*kWABReportingClasses));
+	unsigned int mcount = 0;
+	Method *methods = class_copyMethodList(cls, &mcount);
+	if (!methods) return;
+	for (unsigned int j = 0; j < mcount; j++) {
+		const char *selName = sel_getName(method_getName(methods[j]));
 
-	for (int i = 0; i < count; i++) {
-		Class cls = list[i];
-		const char *clsName = class_getName(cls);
-		BOOL reportingClass = WABNameMatchesAny(clsName, kWABReportingClasses,
-		                                         sizeof(kWABReportingClasses) / sizeof(*kWABReportingClasses));
-		unsigned int mcount = 0;
-		Method *methods = class_copyMethodList(cls, &mcount);
-		if (!methods) continue;
-		for (unsigned int j = 0; j < mcount; j++) {
-			const char *selName = sel_getName(method_getName(methods[j]));
-
-			// Expired-build state machine, anywhere it lives.
-			if (WABNameMatchesAny(selName, kWABExpirySelectors, sizeof(kWABExpirySelectors) / sizeof(*kWABExpirySelectors)) ||
-			    WABNameMatchesAny(selName, kWABExpiryPatterns, sizeof(kWABExpiryPatterns) / sizeof(*kWABExpiryPatterns))) {
-				WABKillMethod(cls, methods[j], NO);
-				continue;
-			}
-
-			// Reporting setters: the login payload / telemetry must carry the spoofed version.
-			if (reportingClass && gSpoof &&
-			    (strcmp(selName, "setOsVersion:") == 0 || strcmp(selName, "setOsBuildNumber:") == 0 ||
-			     strcmp(selName, "setOsVersionString:") == 0)) {
-				BOOL isVersion = strcmp(selName, "setOsBuildNumber:") != 0;
-				if (!WABClaimHook(cls, method_getName(methods[j]))) continue;
-				IMP orig = method_getImplementation(methods[j]);
-				SEL sel = method_getName(methods[j]);
-				NSString *fixed = isVersion ? gFakeVersion : gFakeBuild;
-				IMP repl = imp_implementationWithBlock(^(id self, id value) {
-					((void (*)(id, SEL, id))orig)(self, sel, fixed);
-				});
-				method_setImplementation(methods[j], repl);
-				WABLog("hook -[%s %s] -> %s", clsName, selName, fixed.UTF8String);
-			}
+		// Expired-build state machine, anywhere it lives.
+		if (WABNameMatchesAny(selName, kWABExpirySelectors, sizeof(kWABExpirySelectors) / sizeof(*kWABExpirySelectors)) ||
+		    WABNameMatchesAny(selName, kWABExpiryPatterns, sizeof(kWABExpiryPatterns) / sizeof(*kWABExpiryPatterns))) {
+			WABKillMethod(cls, methods[j], NO);
+			continue;
 		}
-		free(methods);
+
+		// Reporting setters: the login payload / telemetry must carry the spoofed version.
+		if (reportingClass && gSpoof &&
+		    (strcmp(selName, "setOsVersion:") == 0 || strcmp(selName, "setOsBuildNumber:") == 0 ||
+		     strcmp(selName, "setOsVersionString:") == 0)) {
+			BOOL isVersion = strcmp(selName, "setOsBuildNumber:") != 0;
+			if (!WABClaimHook(cls, method_getName(methods[j]))) continue;
+			IMP orig = method_getImplementation(methods[j]);
+			SEL sel = method_getName(methods[j]);
+			NSString *fixed = isVersion ? gFakeVersion : gFakeBuild;
+			IMP repl = imp_implementationWithBlock(^(id self, id value) {
+				((void (*)(id, SEL, id))orig)(self, sel, fixed);
+			});
+			method_setImplementation(methods[j], repl);
+			WABLog("hook -[%s %s] -> %s", clsName, selName, fixed.UTF8String);
+		}
 	}
-	free(list);
-	WABLog("sweep done: %d hooks installed", atomic_load(&gHookInstallCount));
+	free(methods);
+}
+
+static void WABSweepAppImages(void) {
+	if (!gBundleDirLen) return;
+	uint32_t images = _dyld_image_count();
+	int swept = 0;
+	for (uint32_t i = 0; i < images; i++) {
+		const char *path = _dyld_get_image_name(i);
+		if (!path) continue;
+		const char *norm = WABNormPath(path);
+		if (strncmp(norm, gBundleDir, gBundleDirLen) != 0 || norm[gBundleDirLen] != '/') continue;
+		unsigned int count = 0;
+		const char **names = objc_copyClassNamesForImage(path, &count);
+		if (!names) continue;
+		for (unsigned int k = 0; k < count; k++) {
+			Class cls = objc_getClass(names[k]);
+			if (cls) WABSweepClass(cls);
+		}
+		free(names);
+		swept++;
+	}
+	WABLog("image sweep: %d images, %d hooks installed", swept, atomic_load(&gHookInstallCount));
 }
 
 static void WABInstallExpiryHooks(void) {
@@ -646,8 +658,6 @@ static void WABInstallExpiryHooks(void) {
 	WABSwap("WARootViewController", "showWarningIfBuildExpiredFrom:appExpirationDate:", NO, noop2);
 	WABSwap("WADeprecationBanner", "isEligible", NO, returnNO);
 
-	// Whatever WhatsApp renamed or moved this release is caught here.
-	WABSweepExpiryAndReporting();
 }
 
 #pragma mark - Alert suppression
@@ -924,10 +934,12 @@ static void WABLoadConfig(void) {
 		WABInstallAlertHooks();
 		WABInstallJailbreakHooks();
 
-		// Late-registered classes (Swift demangling, lazy bundles) get the same sweep.
+		// After launch only: 1.1.0 called objc_getClassList() here, which realises every class
+		// inside dyld init and crashed WhatsApp at pc=0. The explicit hooks above and the alert
+		// hook cover the window before the first sweep.
 		for (int i = 1; i <= 3; i++)
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-				WABSweepExpiryAndReporting();
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+				WABSweepAppImages();
 			});
 	}
 }
