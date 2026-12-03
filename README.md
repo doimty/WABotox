@@ -24,6 +24,13 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
+## 1.1.1
+
+1.1.0 called `objc_getClassList()` from `%ctor`. That realises every class in the process while
+dyld is still running initializers; WhatsApp's Swift singleton metadata is not ready that early and
+the app died with `EXC_BAD_ACCESS at pc=0` inside `realizeAllClasses`. 1.1.1 enumerates classes per
+image (`objc_copyClassNamesForImage`, app bundle only) and only after launch.
+
 ## 1.1.0 changes
 
 - Class-agnostic hook sweep: every loaded class is scanned by selector name for
