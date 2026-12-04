@@ -17,6 +17,7 @@
 #import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <mach-o/nlist.h>
 #import <mach-o/getsect.h>
 #import <sys/sysctl.h>
 #import <sys/utsname.h>
@@ -35,7 +36,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.1.2"
+#define WAB_TWEAK_VERSION "1.1.3"
 #endif
 
 #ifndef WAB_VERSION
@@ -827,6 +828,73 @@ static void WABInstallAlertHooks(void) {
 	WABLog("alert hooks installed");
 }
 
+#pragma mark - Deprecated-platform cutoff (the real gate)
+
+// Empirically established on WhatsApp 26.46.74 / iOS 15.1.1:
+//   WAIsAfterDeprecatedPlatformCutoffDate() returned 1 on a device whose clock is past
+//   WADeprecatedPlatformCutOffDate() = 817754400 (CFAbsoluteTime) = 2026-11-30 18:00 UTC.
+// Forcing it to 0 removed the "you cannot send messages, WhatsApp no longer supports your
+// phone" footer immediately, while sending had already been working. It is a DATE gate, not an
+// OS-version gate - which is why spoofing the reported OS version never helped.
+//
+// Neither symbol is in the export trie (dlsym fails), so the address is resolved from the
+// image's LC_SYMTAB by name. That survives Meta renaming classes and keeps working after
+// updates as long as the symbol exists.
+static int (*orig_WAIsAfterDeprecatedPlatformCutoffDate)(void);
+static int hook_WAIsAfterDeprecatedPlatformCutoffDate(void) {
+	int real = orig_WAIsAfterDeprecatedPlatformCutoffDate ? orig_WAIsAfterDeprecatedPlatformCutoffDate() : 1;
+	static _Atomic int logged;
+	if (atomic_fetch_add(&logged, 1) < 5)
+		WABLog("deprecated-platform cutoff: original=%d -> 0", real);
+	return 0;
+}
+
+// Returns the runtime address of `symName` defined in image `imagePath` (substring match).
+static void *WABFindSymbolInImage(const char *imagePath, const char *symName) {
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *path = _dyld_get_image_name(i);
+		if (!path || !strstr(path, imagePath)) continue;
+		const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+		if (!mh || mh->magic != MH_MAGIC_64) continue;
+
+		const struct symtab_command *symtab = NULL;
+		uint64_t textVMAddr = 0;
+		const struct load_command *lc = (const struct load_command *)(mh + 1);
+		for (uint32_t c = 0; c < mh->ncmds; c++,
+		     lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+			if (lc->cmd == LC_SYMTAB) symtab = (const struct symtab_command *)lc;
+			else if (lc->cmd == LC_SEGMENT_64 &&
+			         strcmp(((const struct segment_command_64 *)lc)->segname, "__TEXT") == 0)
+				textVMAddr = ((const struct segment_command_64 *)lc)->vmaddr;
+		}
+		if (!symtab) continue;
+
+		const struct nlist_64 *syms = (const struct nlist_64 *)((const char *)mh + symtab->symoff);
+		const char *strs = (const char *)mh + symtab->stroff;
+		for (uint32_t s = 0; s < symtab->nsyms; s++) {
+			if (!syms[s].n_un.n_strx) continue;
+			if (strcmp(strs + syms[s].n_un.n_strx, symName) != 0) continue;
+			if ((syms[s].n_type & N_STAB) || !(syms[s].n_type & N_SECT)) continue;
+			if (syms[s].n_value < textVMAddr) continue;
+			// mh is a runtime pointer; n_value is a link-time vmaddr, so subtract __TEXT's.
+			return (void *)((char *)mh + (syms[s].n_value - textVMAddr));
+		}
+	}
+	return NULL;
+}
+
+static void WABInstallDeprecatedPlatformHook(void) {
+	void *p = WABFindSymbolInImage("SharedModules", "_WAIsAfterDeprecatedPlatformCutoffDate");
+	if (!p) p = WABFindSymbolInImage("SharedModules", "WAIsAfterDeprecatedPlatformCutoffDate");
+	if (!p) {
+		WABLog("cutoff symbol not found in SharedModules");
+		return;
+	}
+	MSHookFunction(p, (void *)hook_WAIsAfterDeprecatedPlatformCutoffDate,
+	               (void **)&orig_WAIsAfterDeprecatedPlatformCutoffDate);
+	WABLog("cutoff hook installed at %p", p);
+}
+
 #pragma mark - Jailbreak reporting
 
 static long hook_ReturnZero(long a, long b, long c, long d, long e, long f, long g, long h) { return 0; }
@@ -1045,6 +1113,7 @@ static void WABLoadConfig(void) {
 		WABInstallExpiryHooks();
 		WABInstallAlertHooks();
 		WABInstallJailbreakHooks();
+		WABInstallDeprecatedPlatformHook();
 
 		// After launch only: 1.1.0 called objc_getClassList() here, which realises every class
 		// inside dyld init and crashed WhatsApp at pc=0. The explicit hooks above and the alert
