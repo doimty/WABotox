@@ -35,8 +35,12 @@
 #import <ptrauth.h>
 #endif
 
+#ifndef WAB_DEBUG
+#define WAB_DEBUG 0
+#endif
+
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.1.3"
+#define WAB_TWEAK_VERSION "1.1.4"
 #endif
 
 #ifndef WAB_VERSION
@@ -70,12 +74,14 @@ static NSString *gRealDotted, *gRealUnderscored, *gFakeUnderscored;
 
 #pragma mark - Logging
 
-// The only way to prove on a device that the tweak was injected, which hooks landed and
-// which alert was suppressed. Lives inside the app container so no sandbox escape is needed:
-//   /var/mobile/Containers/Data/Application/<UUID>/Library/Caches/WABotox.log
+// Off in release builds. Build with WAB_DEBUG=1 to write
+//   <app container>/Library/Caches/WABotox.log
+// which proves injection, which hooks landed and which alert was suppressed.
+static int gSuppressedAlerts;
+
+#if WAB_DEBUG
 static char gLogPath[PATH_MAX];
 static FILE *gLogFP;
-static int gSuppressedAlerts;
 
 static void WABLogOpen(void) {
 	const char *home = getenv("HOME");
@@ -99,6 +105,10 @@ static void WABLog(const char *fmt, ...) {
 	fputc('\n', gLogFP);
 	fflush(gLogFP);
 }
+#else
+static inline void WABLogOpen(void) {}
+static inline void WABLog(const char *fmt, ...) { (void)fmt; }
+#endif
 
 #pragma mark - Caller filtering
 

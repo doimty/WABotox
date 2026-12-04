@@ -68,11 +68,11 @@ image (`objc_copyClassNamesForImage`, app bundle only) and only after launch.
 - Alert-level fallback: a presented `UIAlertController` (or any view controller whose class name
   contains `Expired`/`Deprecat`) whose title/message matches the deprecation wording is dropped,
   and the exact text is logged.
-- Full diagnostic log (see below).
+- Optional diagnostic log, off by default (see below).
 
 ## Verify
 
-After installing and relaunching WhatsApp, read:
+Release builds write no log. For debugging, build with `make package WAB_DEBUG=1`, relaunch WhatsApp and read:
 
 ```
 /var/mobile/Containers/Data/Application/<WhatsApp-UUID>/Library/Caches/WABotox.log
