@@ -849,50 +849,66 @@ static int hook_WAIsAfterDeprecatedPlatformCutoffDate(void) {
 	return 0;
 }
 
-// Returns the runtime address of `symName` defined in image `imagePath` (substring match).
-static void *WABFindSymbolInImage(const char *imagePath, const char *symName) {
+// Returns the runtime address of `symName` defined in an image whose path ends with `imageSuffix`.
+// symoff/stroff are FILE offsets into __LINKEDIT, so they are translated through __LINKEDIT's
+// vmaddr/fileoff (not added to the header: that only works when __DATA has no zero-fill gap).
+static void *WABFindSymbolInImage(const char *imageSuffix, const char *symName) {
+	size_t suffixLen = strlen(imageSuffix);
 	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
 		const char *path = _dyld_get_image_name(i);
-		if (!path || !strstr(path, imagePath)) continue;
+		if (!path) continue;
+		size_t len = strlen(path);
+		if (len < suffixLen || strcmp(path + len - suffixLen, imageSuffix) != 0) continue;
 		const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
 		if (!mh || mh->magic != MH_MAGIC_64) continue;
+		intptr_t slide = _dyld_get_image_vmaddr_slide(i);
 
 		const struct symtab_command *symtab = NULL;
-		uint64_t textVMAddr = 0;
+		const struct segment_command_64 *linkedit = NULL;
 		const struct load_command *lc = (const struct load_command *)(mh + 1);
 		for (uint32_t c = 0; c < mh->ncmds; c++,
 		     lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
 			if (lc->cmd == LC_SYMTAB) symtab = (const struct symtab_command *)lc;
 			else if (lc->cmd == LC_SEGMENT_64 &&
-			         strcmp(((const struct segment_command_64 *)lc)->segname, "__TEXT") == 0)
-				textVMAddr = ((const struct segment_command_64 *)lc)->vmaddr;
+			         strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT) == 0)
+				linkedit = (const struct segment_command_64 *)lc;
 		}
-		if (!symtab) continue;
+		if (!symtab || !linkedit || !symtab->nsyms) continue;
 
-		const struct nlist_64 *syms = (const struct nlist_64 *)((const char *)mh + symtab->symoff);
-		const char *strs = (const char *)mh + symtab->stroff;
+		uintptr_t base = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+		const struct nlist_64 *syms = (const struct nlist_64 *)(base + symtab->symoff);
+		const char *strs = (const char *)(base + symtab->stroff);
 		for (uint32_t s = 0; s < symtab->nsyms; s++) {
-			if (!syms[s].n_un.n_strx) continue;
-			if (strcmp(strs + syms[s].n_un.n_strx, symName) != 0) continue;
-			if ((syms[s].n_type & N_STAB) || !(syms[s].n_type & N_SECT)) continue;
-			if (syms[s].n_value < textVMAddr) continue;
-			// mh is a runtime pointer; n_value is a link-time vmaddr, so subtract __TEXT's.
-			return (void *)((char *)mh + (syms[s].n_value - textVMAddr));
+			uint32_t strx = syms[s].n_un.n_strx;
+			if (!strx || strx >= symtab->strsize) continue;
+			if ((syms[s].n_type & N_STAB) || (syms[s].n_type & N_TYPE) != N_SECT) continue;
+			if (strcmp(strs + strx, symName) != 0) continue;
+			return (void *)(syms[s].n_value + slide);
 		}
 	}
 	return NULL;
 }
 
-static void WABInstallDeprecatedPlatformHook(void) {
-	void *p = WABFindSymbolInImage("SharedModules", "_WAIsAfterDeprecatedPlatformCutoffDate");
-	if (!p) p = WABFindSymbolInImage("SharedModules", "WAIsAfterDeprecatedPlatformCutoffDate");
-	if (!p) {
-		WABLog("cutoff symbol not found in SharedModules");
-		return;
-	}
+static BOOL WABTryInstallDeprecatedPlatformHook(void) {
+	static _Atomic int installed;
+	if (atomic_load(&installed)) return YES;
+	const char *image = "/SharedModules.framework/SharedModules";
+	void *p = WABFindSymbolInImage(image, "_WAIsAfterDeprecatedPlatformCutoffDate");
+	if (!p) return NO;
+	if (atomic_exchange(&installed, 1)) return YES;
 	MSHookFunction(p, (void *)hook_WAIsAfterDeprecatedPlatformCutoffDate,
 	               (void **)&orig_WAIsAfterDeprecatedPlatformCutoffDate);
 	WABLog("cutoff hook installed at %p", p);
+	return YES;
+}
+
+static void WABInstallDeprecatedPlatformHook(void) {
+	if (WABTryInstallDeprecatedPlatformHook()) return;
+	// SharedModules is normally linked at launch; retry once the app is running in case it is late.
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (!WABTryInstallDeprecatedPlatformHook())
+			WABLog("cutoff symbol not found in SharedModules");
+	});
 }
 
 #pragma mark - Jailbreak reporting
