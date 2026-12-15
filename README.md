@@ -24,17 +24,6 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
-## 1.1.6
-
-Restores the chat input accessory bar after returning from a chat subpage, so the attachment
-and camera buttons remain available.
-
-## 1.1.7
-
-Tracks input accessories after they have appeared in a window, then retries recovery across
-`viewWillAppear:` and `viewDidAppear:` for the controller, its child controllers, and text input
-views. Unseen accessories are not activated, avoiding keyboard presentation on unrelated pages.
-
 ## 1.1.5
 
 1.1.4 crashed when tapping the attachment button: `EXC_BREAKPOINT (brk #1)` at
