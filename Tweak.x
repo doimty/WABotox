@@ -40,7 +40,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.1.6"
+#define WAB_TWEAK_VERSION "1.1.7"
 #endif
 
 #ifndef WAB_VERSION
@@ -835,46 +835,259 @@ static void WABInstallAlertHooks(void) {
 
 #pragma mark - Chat input bar recovery
 
-static BOOL WABViewTreeHasInputFirstResponder(UIView *view) {
-	if (!view || ![view respondsToSelector:@selector(isFirstResponder)]) return NO;
-	if ([view isFirstResponder])
-		return [view respondsToSelector:@selector(conformsToProtocol:)] &&
-		       [view conformsToProtocol:@protocol(UIKeyInput)];
-	if (![view respondsToSelector:@selector(subviews)]) return NO;
-	for (UIView *subview in [view subviews])
-		if (WABViewTreeHasInputFirstResponder(subview)) return YES;
-	return NO;
+static char gWABSeenInputAccessoriesKey;
+static char gWABSeenInputAccessoryOwnerKey;
+static char gWABInputAccessoryCandidateKey;
+static char gWABInputAccessoryWindowSeenKey;
+
+static BOOL WABIsChatInputResponder(id object) {
+	@try {
+		if (!object || ![object respondsToSelector:@selector(becomeFirstResponder)] ||
+		    ![object respondsToSelector:@selector(conformsToProtocol:)]) return NO;
+		if ([object isKindOfClass:[UITextField class]] || [object isKindOfClass:[UITextView class]]) return YES;
+		return [object conformsToProtocol:@protocol(UIKeyInput)];
+	} @catch (id ex) { return NO; }
+}
+
+static CGFloat WABInputAccessoryHeight(UIView *accessory) {
+	@try {
+		if (!accessory || ![accessory respondsToSelector:@selector(bounds)] ||
+		    ![accessory respondsToSelector:@selector(frame)]) return 0;
+		CGFloat height = MAX(accessory.bounds.size.height, accessory.frame.size.height);
+		if ([accessory respondsToSelector:@selector(intrinsicContentSize)])
+			height = MAX(height, accessory.intrinsicContentSize.height);
+		return height >= 30.0 && height <= 120.0 ? height : 0;
+	} @catch (id ex) { return 0; }
+}
+
+static BOOL WABAccessoryWasMounted(id owner, UIView *accessory) {
+	@try {
+		if (!owner || !accessory || ![owner respondsToSelector:@selector(class)]) return NO;
+		id mounted = objc_getAssociatedObject(accessory, &gWABInputAccessoryWindowSeenKey);
+		if ([mounted respondsToSelector:@selector(boolValue)] && [mounted boolValue]) return YES;
+		id ownerSeen = objc_getAssociatedObject(owner, &gWABSeenInputAccessoryOwnerKey);
+		if ([ownerSeen respondsToSelector:@selector(boolValue)] && [ownerSeen boolValue]) return YES;
+		NSHashTable *accessories = objc_getAssociatedObject(owner, &gWABSeenInputAccessoriesKey);
+		return [accessories isKindOfClass:[NSHashTable class]] && [accessories containsObject:accessory];
+	} @catch (id ex) { return NO; }
+}
+
+static void WABRememberMountedAccessory(id owner, UIView *accessory) {
+	@try {
+		if (!owner || !accessory || ![owner respondsToSelector:@selector(class)]) return;
+		objc_setAssociatedObject(accessory, &gWABInputAccessoryWindowSeenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		objc_setAssociatedObject(owner, &gWABSeenInputAccessoryOwnerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		NSHashTable *accessories = objc_getAssociatedObject(owner, &gWABSeenInputAccessoriesKey);
+		if (![accessories isKindOfClass:[NSHashTable class]]) {
+			accessories = [NSHashTable weakObjectsHashTable];
+			objc_setAssociatedObject(owner, &gWABSeenInputAccessoriesKey, accessories, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		}
+		[accessories addObject:accessory];
+	} @catch (id ex) {}
+}
+
+static void WABRememberVisibleInputAccessoryWindow(UIView *view) {
+	@try {
+		id candidate = objc_getAssociatedObject(view, &gWABInputAccessoryCandidateKey);
+		if (![candidate respondsToSelector:@selector(boolValue)] || ![candidate boolValue] ||
+		    !view.window || view.hidden || view.alpha <= 0.01 || WABInputAccessoryHeight(view) == 0) return;
+		objc_setAssociatedObject(view, &gWABInputAccessoryWindowSeenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		WABLog("chat input accessory mounted: class=%s height=%.1f", NSStringFromClass([view class]).UTF8String ?: "?",
+		       WABInputAccessoryHeight(view));
+	} @catch (id ex) {}
+}
+
+static id WABObserveInputAccessory(id owner, IMP orig, SEL sel) {
+	@try {
+		if (!orig || !owner) return nil;
+		id accessory = ((id (*)(id, SEL))orig)(owner, sel);
+		if ([accessory isKindOfClass:[UIView class]] && WABInputAccessoryHeight(accessory) > 0)
+			objc_setAssociatedObject(accessory, &gWABInputAccessoryCandidateKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		return accessory;
+	} @catch (id ex) { return nil; }
+}
+
+static BOOL WABControllerIsVisibleInContainerHierarchy(id controller) {
+	@try {
+		id current = controller;
+		while ([current respondsToSelector:@selector(parentViewController)]) {
+			id parent = [current parentViewController];
+			if (!parent) break;
+			if ([parent isKindOfClass:[UINavigationController class]] &&
+			    [parent respondsToSelector:@selector(visibleViewController)] && [parent visibleViewController] != current)
+				return NO;
+			if ([parent isKindOfClass:[UITabBarController class]] &&
+			    [parent respondsToSelector:@selector(selectedViewController)] && [parent selectedViewController] != current)
+				return NO;
+			current = parent;
+		}
+		return YES;
+	} @catch (id ex) { return NO; }
+}
+
+static UIView *WABFindInputFirstResponder(UIView *view, NSUInteger depth) {
+	@try {
+		if (!view || depth > 64) return nil;
+		if ([view respondsToSelector:@selector(isFirstResponder)] && [view isFirstResponder] &&
+		    WABIsChatInputResponder(view)) return view;
+		if (![view respondsToSelector:@selector(subviews)]) return nil;
+		for (UIView *subview in view.subviews) {
+			UIView *responder = WABFindInputFirstResponder(subview, depth + 1);
+			if (responder) return responder;
+		}
+	} @catch (id ex) {}
+	return nil;
+}
+
+static void WABCollectVisibleInputResponders(UIView *view, UIWindow *window, NSMutableArray *responders, NSUInteger depth) {
+	@try {
+		if (!view || !window || depth > 64 || view.hidden || view.alpha <= 0.01 || view.window != window) return;
+		if (WABIsChatInputResponder(view)) [responders addObject:view];
+		if (![view respondsToSelector:@selector(subviews)]) return;
+		for (UIView *subview in view.subviews)
+			WABCollectVisibleInputResponders(subview, window, responders, depth + 1);
+	} @catch (id ex) {}
+}
+
+static void WABReloadResponder(id responder, NSString *action, const char *controllerName) {
+	@try {
+		if (!responder || ![responder respondsToSelector:@selector(reloadInputViews)]) return;
+		[responder reloadInputViews];
+		WABLog("chat input recovery: vc=%s responder=%s action=%s",
+		       controllerName ?: "?", NSStringFromClass([responder class]).UTF8String ?: "?", action.UTF8String ?: "?");
+	} @catch (id ex) {}
+}
+
+static void WABInspectInputAccessoryOwner(id owner, UIWindow *window, NSMutableArray *recoveryOwners,
+	                                      const char *controllerName) {
+	@try {
+		if (!owner || ![owner respondsToSelector:@selector(inputAccessoryView)]) return;
+		id candidate = [owner inputAccessoryView];
+		if (![candidate isKindOfClass:[UIView class]]) return;
+		UIView *accessory = candidate;
+		CGFloat height = WABInputAccessoryHeight(accessory);
+		if (height == 0) return;
+		objc_setAssociatedObject(accessory, &gWABInputAccessoryCandidateKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+		UIView *superview = [accessory respondsToSelector:@selector(superview)] ? accessory.superview : nil;
+		UIWindow *accessoryWindow = [accessory respondsToSelector:@selector(window)] ? accessory.window : nil;
+		BOOL mounted = superview != nil && accessoryWindow != nil;
+		BOOL seen = WABAccessoryWasMounted(owner, accessory);
+		BOOL hidden = [accessory respondsToSelector:@selector(isHidden)] && accessory.hidden;
+		CGFloat alpha = [accessory respondsToSelector:@selector(alpha)] ? accessory.alpha : 1.0;
+		if (mounted && !seen) {
+			if (!hidden && alpha > 0.01) WABRememberMountedAccessory(owner, accessory);
+			WABLog("chat input observed: vc=%s owner=%s accessory=%s height=%.1f superview_nil=0 window_nil=0 hidden=%d alpha=%.2f action=%s",
+			       controllerName ?: "?", NSStringFromClass([owner class]).UTF8String ?: "?",
+			       NSStringFromClass([accessory class]).UTF8String ?: "?", height, hidden, alpha,
+			       (!hidden && alpha > 0.01) ? "record_visible" : "skip_unseen");
+			return;
+		}
+		if (mounted && !hidden && alpha > 0.01) WABRememberMountedAccessory(owner, accessory);
+		if (!seen) {
+			WABLog("chat input candidate: vc=%s owner=%s accessory=%s height=%.1f superview_nil=%d window_nil=%d action=skip_unseen",
+			       controllerName ?: "?", NSStringFromClass([owner class]).UTF8String ?: "?",
+			       NSStringFromClass([accessory class]).UTF8String ?: "?", height, superview == nil, accessoryWindow == nil);
+			return;
+		}
+
+		BOOL needsRecovery = !mounted || hidden || alpha < 0.99;
+		WABLog("chat input candidate: vc=%s owner=%s accessory=%s height=%.1f superview_nil=%d window_nil=%d hidden=%d alpha=%.2f action=%s",
+		       controllerName ?: "?", NSStringFromClass([owner class]).UTF8String ?: "?",
+		       NSStringFromClass([accessory class]).UTF8String ?: "?", height, superview == nil,
+		       accessoryWindow == nil, hidden, alpha, needsRecovery ? "recover" : "none");
+		if (!needsRecovery || !window) return;
+
+		if ([accessory respondsToSelector:@selector(setHidden:)]) accessory.hidden = NO;
+		if (alpha < 0.99 && [accessory respondsToSelector:@selector(setAlpha:)]) accessory.alpha = 1.0;
+		if (![recoveryOwners containsObject:owner]) [recoveryOwners addObject:owner];
+	} @catch (id ex) {}
+}
+
+static void WABInspectInputAccessoryViews(UIView *view, UIWindow *window, NSMutableArray *recoveryOwners,
+	                                      const char *controllerName, NSUInteger depth) {
+	@try {
+		if (!view || depth > 64) return;
+		WABInspectInputAccessoryOwner(view, window, recoveryOwners, controllerName);
+		if (![view respondsToSelector:@selector(subviews)]) return;
+		for (UIView *subview in view.subviews)
+			WABInspectInputAccessoryViews(subview, window, recoveryOwners, controllerName, depth + 1);
+	} @catch (id ex) {}
+}
+
+static void WABRestoreInputAccessoriesInController(id controller, NSUInteger depth) {
+	@try {
+		if (!controller || depth > 16 || ![controller respondsToSelector:@selector(class)] ||
+		    ![controller respondsToSelector:@selector(view)]) return;
+		NSString *className = NSStringFromClass([controller class]);
+		const char *controllerName = className.UTF8String ?: "?";
+		BOOL dismissing = ([controller respondsToSelector:@selector(isBeingDismissed)] && [controller isBeingDismissed]) ||
+		                  ([controller respondsToSelector:@selector(isMovingFromParentViewController)] &&
+		                   [controller isMovingFromParentViewController]);
+		UIView *view = [controller view];
+		UIWindow *window = [view respondsToSelector:@selector(window)] ? view.window : nil;
+		BOOL covered = [controller respondsToSelector:@selector(presentedViewController)] &&
+		               [controller presentedViewController] != nil;
+		BOOL viewVisible = window && !view.hidden && view.alpha > 0.01 && WABControllerIsVisibleInContainerHierarchy(controller);
+		NSMutableArray *recoveryOwners = [NSMutableArray array];
+
+		if (!dismissing) {
+			WABInspectInputAccessoryOwner(controller, window, recoveryOwners, controllerName);
+			WABInspectInputAccessoryViews(view, window, recoveryOwners, controllerName, 0);
+		}
+
+		if (viewVisible && !dismissing && !covered && recoveryOwners.count) {
+			UIView *firstResponder = WABFindInputFirstResponder(view, 0);
+			if (firstResponder) WABReloadResponder(firstResponder, @"reload_current_input", controllerName);
+			for (id owner in recoveryOwners) {
+				if ([owner respondsToSelector:@selector(isFirstResponder)] && [owner isFirstResponder]) {
+					WABReloadResponder(owner, @"reload_owner", controllerName);
+					continue;
+				}
+				if (firstResponder && owner != firstResponder) continue;
+				if ([owner respondsToSelector:@selector(becomeFirstResponder)] &&
+				    [owner respondsToSelector:@selector(reloadInputViews)] && [owner becomeFirstResponder]) {
+					WABReloadResponder(owner, @"become_owner_and_reload", controllerName);
+					firstResponder = [owner isKindOfClass:[UIView class]] ? owner : firstResponder;
+				}
+			}
+			if (!firstResponder) {
+				NSMutableArray *responders = [NSMutableArray array];
+				WABCollectVisibleInputResponders(view, window, responders, 0);
+				for (id responder in responders) {
+					if ([responder respondsToSelector:@selector(becomeFirstResponder)] &&
+					    [responder respondsToSelector:@selector(reloadInputViews)] && [responder becomeFirstResponder]) {
+						WABReloadResponder(responder, @"become_input_and_reload", controllerName);
+						firstResponder = responder;
+						break;
+					}
+				}
+			}
+			if (!firstResponder && [controller respondsToSelector:@selector(becomeFirstResponder)] &&
+			    [controller respondsToSelector:@selector(reloadInputViews)] && [controller becomeFirstResponder])
+				WABReloadResponder(controller, @"become_controller_and_reload", controllerName);
+		}
+
+		if ([controller respondsToSelector:@selector(childViewControllers)])
+			for (id child in [controller childViewControllers])
+				WABRestoreInputAccessoriesInController(child, depth + 1);
+	} @catch (id ex) {}
 }
 
 static void WABRestoreChatInputAccessoryView(id controller) {
+	@try { WABRestoreInputAccessoriesInController(controller, 0); }
+	@catch (id ex) {}
+}
+
+static void WABScheduleChatInputAccessoryRecovery(id controller) {
 	@try {
-		if (!controller || ![controller respondsToSelector:@selector(class)] ||
-		    ![controller respondsToSelector:@selector(isBeingDismissed)] ||
-		    ![controller respondsToSelector:@selector(isMovingFromParentViewController)] ||
-		    ![controller respondsToSelector:@selector(view)] ||
-		    ![controller respondsToSelector:@selector(inputAccessoryView)] ||
-		    ![controller respondsToSelector:@selector(becomeFirstResponder)] ||
-		    ![controller respondsToSelector:@selector(reloadInputViews)]) return;
-
-		NSString *className = NSStringFromClass([controller class]);
-		if (![className containsString:@"Chat"] || [className containsString:@"ChatList"] ||
-		    [className containsString:@"Chats"] || [controller isBeingDismissed] ||
-		    [controller isMovingFromParentViewController]) return;
-
-		UIView *view = [controller view];
-		if (!view || ![view respondsToSelector:@selector(window)]) return;
-		UIWindow *window = view.window;
-		UIView *accessory = [controller inputAccessoryView];
-		if (!window || !accessory || ![accessory respondsToSelector:@selector(setHidden:)]) return;
-
-		[accessory setHidden:NO];
-		if ([accessory respondsToSelector:@selector(alpha)] &&
-		    [accessory respondsToSelector:@selector(setAlpha:)] && [accessory alpha] < 1.0)
-			[accessory setAlpha:1.0];
-
-		if (!WABViewTreeHasInputFirstResponder(window)) {
-			[controller becomeFirstResponder];
-			[controller reloadInputViews];
+		const NSTimeInterval delays[] = {0.0, 0.1, 0.3, 0.6};
+		for (NSUInteger i = 0; i < sizeof(delays) / sizeof(*delays); i++) {
+			int64_t delta = (int64_t)(delays[i] * NSEC_PER_SEC);
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delta), dispatch_get_main_queue(), ^{
+				@try { WABRestoreChatInputAccessoryView(controller); }
+				@catch (id ex) {}
+			});
 		}
 	} @catch (id ex) {}
 }
@@ -883,17 +1096,38 @@ static void WABInstallChatInputBarHooks(void) {
 	static BOOL done;
 	if (done) return;
 	done = YES;
-	WABSwap("UIViewController", "viewDidAppear:", NO, ^id(IMP orig, SEL sel) {
-		return ^(id self, BOOL animated) {
+	BOOL inputAccessory = WABSwap("UIResponder", "inputAccessoryView", NO, ^id(IMP orig, SEL sel) {
+		return ^id(id self) { return WABObserveInputAccessory(self, orig, sel); };
+	});
+	BOOL controllerAccessory = WABSwap("UIViewController", "inputAccessoryView", NO, ^id(IMP orig, SEL sel) {
+		return ^id(id self) { return WABObserveInputAccessory(self, orig, sel); };
+	});
+	BOOL didMoveToWindow = WABSwap("UIView", "didMoveToWindow", NO, ^id(IMP orig, SEL sel) {
+		return ^(id self) {
 			@try {
-				((void (*)(id, SEL, BOOL))orig)(self, sel, animated);
-				dispatch_async(dispatch_get_main_queue(), ^{
-					WABRestoreChatInputAccessoryView(self);
-				});
+				if (orig) ((void (*)(id, SEL))orig)(self, sel);
+				if ([self isKindOfClass:[UIView class]]) WABRememberVisibleInputAccessoryWindow(self);
 			} @catch (id ex) {}
 		};
 	});
-	WABLog("chat input bar hooks installed");
+	BOOL willAppear = WABSwap("UIViewController", "viewWillAppear:", NO, ^id(IMP orig, SEL sel) {
+		return ^(id self, BOOL animated) {
+			@try {
+				if (orig) ((void (*)(id, SEL, BOOL))orig)(self, sel, animated);
+				WABScheduleChatInputAccessoryRecovery(self);
+			} @catch (id ex) {}
+		};
+	});
+	BOOL didAppear = WABSwap("UIViewController", "viewDidAppear:", NO, ^id(IMP orig, SEL sel) {
+		return ^(id self, BOOL animated) {
+			@try {
+				if (orig) ((void (*)(id, SEL, BOOL))orig)(self, sel, animated);
+				WABScheduleChatInputAccessoryRecovery(self);
+			} @catch (id ex) {}
+		};
+	});
+	WABLog("chat input bar hooks installed: inputAccessoryView=%d controllerAccessory=%d didMoveToWindow=%d viewWillAppear=%d viewDidAppear=%d",
+	       inputAccessory, controllerAccessory, didMoveToWindow, willAppear, didAppear);
 }
 
 #pragma mark - Deprecated-platform cutoff (the real gate)
