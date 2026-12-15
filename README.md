@@ -24,6 +24,10 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
+## 1.1.6
+
+Restore `WAChatBar` visibility and layout when returning to a chat without changing keyboard focus.
+
 ## 1.1.5
 
 1.1.4 crashed when tapping the attachment button: `EXC_BREAKPOINT (brk #1)` at
@@ -90,7 +94,7 @@ Release builds write no log. For debugging, build with `make package WAB_DEBUG=1
 Expected first lines:
 
 ```
----- WABotox 1.1.0 loaded (pid 1234) ----
+---- WABotox 1.1.6 loaded (pid 1234) ----
 bundle /private/var/containers/Bundle/Application/<UUID>/WhatsApp.app | real 15.1.1 -> reporting 27.2.1 (24B156), spoof 1
 hook -[WARootViewController isBuildExpired]
 ...

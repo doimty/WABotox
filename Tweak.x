@@ -5,7 +5,7 @@
 //          inside the app bundle (main binary, SharedModules, bundled frameworks).
 //          System frameworks keep seeing the real OS.
 // App hooks: WhatsApp-specific reporting setters and the expired-build state machine.
-// Truthful on purpose: __availability_version_check, _swift_stdlib_operatingSystemVersion,
+// Truthful on purpose: _swift_stdlib_operatingSystemVersion,
 //          kern.osproductversion (only consumer is an availability probe), and the
 //          METAAvailability / METAOSBuildIsAtLeast helpers.
 //
@@ -40,7 +40,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.1.5"
+#define WAB_TWEAK_VERSION "1.1.6"
 #endif
 
 #ifndef WAB_VERSION
@@ -127,7 +127,7 @@ static const char *WABNormPath(const char *p) {
 
 static void WABImageAdded(const struct mach_header *mh, intptr_t slide) {
 	Dl_info info;
-	if (!dladdr(mh, &info) || !info.dli_fname) return;
+	if (!mh || !dladdr(mh, &info) || !info.dli_fname) return;
 	Dl_info me;
 	if (dladdr((void *)&WABImageAdded, &me) && me.dli_fbase == (void *)mh) return;
 
@@ -217,6 +217,7 @@ static NSComparisonResult WABCompare(NSOperatingSystemVersion a, NSOperatingSyst
 
 static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
 static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+	if (!orig_sysctlbyname) { errno = ENOSYS; return -1; }
 	if (name && !newp && gSpoof && gTruth == 0) {
 		int kind = WABCallerKind(__builtin_return_address(0));
 		if (kind & WABCallerApp) {
@@ -239,6 +240,7 @@ static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void
 
 static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t);
 static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+	if (!orig_sysctl) { errno = ENOSYS; return -1; }
 	if (name && namelen == 2 && name[0] == CTL_KERN && !newp && gSpoof && gTruth == 0) {
 		int kind = WABCallerKind(__builtin_return_address(0));
 		if (kind & WABCallerApp) {
@@ -261,6 +263,7 @@ static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, vo
 
 static int (*orig_uname)(struct utsname *);
 static int hook_uname(struct utsname *u) {
+	if (!orig_uname) { errno = ENOSYS; return -1; }
 	int r = orig_uname(u);
 	if (r == 0 && u && WAB_FROM(WABCallerApp | WABCallerCFNetwork)) {
 		strlcpy(u->release, gFakeDarwinC, sizeof(u->release));
@@ -272,6 +275,7 @@ static int hook_uname(struct utsname *u) {
 // SharedModules reads SystemVersion.plist through CFReadStream + CFPropertyListCreateWithData.
 static CFPropertyListRef (*orig_CFPropertyListCreateWithData)(CFAllocatorRef, CFDataRef, CFOptionFlags, CFPropertyListFormat *, CFErrorRef *);
 static CFPropertyListRef hook_CFPropertyListCreateWithData(CFAllocatorRef alloc, CFDataRef data, CFOptionFlags opts, CFPropertyListFormat *fmt, CFErrorRef *err) {
+	if (!orig_CFPropertyListCreateWithData) return NULL;
 	CFPropertyListRef r = orig_CFPropertyListCreateWithData(alloc, data, opts, fmt, err);
 	if (r && WAB_FROM_APP() && WABIsSystemVersionDict(r)) {
 		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(alloc, 0, (CFDictionaryRef)r);
@@ -289,6 +293,7 @@ static CFPropertyListRef hook_CFPropertyListCreateWithData(CFAllocatorRef alloc,
 // reported Darwin version. Only CFNetwork asking about the CFNetwork bundle is affected.
 static CFTypeRef (*orig_CFBundleGetValueForInfoDictionaryKey)(CFBundleRef, CFStringRef);
 static CFTypeRef hook_CFBundleGetValueForInfoDictionaryKey(CFBundleRef bundle, CFStringRef key) {
+	if (!orig_CFBundleGetValueForInfoDictionaryKey) return NULL;
 	if (bundle && key && gFakeCFNetworkVersion && WAB_FROM(WABCallerCFNetwork) && CFEqual(key, kCFBundleVersionKey)) {
 		CFStringRef ident = CFBundleGetIdentifier(bundle);
 		if (ident && CFEqual(ident, CFSTR("com.apple.CFNetwork")))
@@ -304,6 +309,7 @@ static CFTypeRef hook_CFBundleGetValueForInfoDictionaryKey(CFBundleRef bundle, C
 typedef long (*WABGenericFn)(long, long, long, long, long, long, long, long);
 static WABGenericFn orig_METAAvailability;
 static long hook_METAAvailability(long a, long b, long c, long d, long e, long f, long g, long h) {
+	if (!orig_METAAvailability) return 0;
 	gTruth++;
 	long r = orig_METAAvailability(a, b, c, d, e, f, g, h);
 	gTruth--;
@@ -313,6 +319,7 @@ static long hook_METAAvailability(long a, long b, long c, long d, long e, long f
 }
 static WABGenericFn orig_METAOSBuildIsAtLeast;
 static long hook_METAOSBuildIsAtLeast(long a, long b, long c, long d, long e, long f, long g, long h) {
+	if (!orig_METAOSBuildIsAtLeast) return 0;
 	gTruth++;
 	long r = orig_METAOSBuildIsAtLeast(a, b, c, d, e, f, g, h);
 	gTruth--;
@@ -334,11 +341,13 @@ static long hook_METAOSBuildIsAtLeast(long a, long b, long c, long d, long e, lo
 #endif
 
 typedef struct { uint32_t platform; uint32_t version; } WABBuildVersion;
-static bool (*orig_availabilityCheck)(uint32_t, WABBuildVersion *);
-static bool hook_availabilityCheck(uint32_t count, WABBuildVersion *versions) {
-	bool r = orig_availabilityCheck ? orig_availabilityCheck(count, versions) : true;
+typedef bool (*WABAvailabilityFn)(uint32_t, WABBuildVersion *);
+static WABAvailabilityFn orig_availabilityCheck, orig_availabilityCheckAlt;
+static bool WABCheckAvailability(WABAvailabilityFn orig, void *caller, uint32_t count, WABBuildVersion *versions) {
+	if (!orig) return false;
+	bool r = orig(count, versions);
 	if (r || !gSpoof || gTruth != 0 || !versions || count == 0) return r;
-	if (!(WABCallerKind(__builtin_return_address(0)) & WABCallerApp)) return r;
+	if (!(WABCallerKind(caller) & WABCallerApp)) return r;
 	for (uint32_t i = 0; i < count; i++) {
 		if (versions[i].platform != 2) return r;  // PLATFORM_IOS only
 		uint32_t major = versions[i].version >> 16;
@@ -350,6 +359,14 @@ static bool hook_availabilityCheck(uint32_t count, WABBuildVersion *versions) {
 	if (atomic_fetch_add(&logged, 1) < 20)
 		WABLog("availability spoof hit: first request %u.%u -> true", versions[0].version >> 16, (versions[0].version >> 8) & 0xFF);
 	return true;
+}
+
+static bool hook_availabilityCheck(uint32_t count, WABBuildVersion *versions) {
+	return WABCheckAvailability(orig_availabilityCheck, __builtin_return_address(0), count, versions);
+}
+
+static bool hook_availabilityCheckAlt(uint32_t count, WABBuildVersion *versions) {
+	return WABCheckAvailability(orig_availabilityCheckAlt, __builtin_return_address(0), count, versions);
 }
 
 // Never patch a symbol that is only a `b <shared stub>` thunk: the target is folded with unrelated code.
@@ -478,6 +495,7 @@ static Method WABFindMethod(Class cls, SEL sel, Class *owner) {
 	for (Class c = cls; c; c = class_getSuperclass(c)) {
 		unsigned int n = 0;
 		Method *list = class_copyMethodList(c, &n);
+		if (!list) continue;
 		Method found = NULL;
 		for (unsigned int i = 0; i < n; i++)
 			if (method_getName(list[i]) == sel) { found = list[i]; break; }
@@ -488,18 +506,112 @@ static Method WABFindMethod(Class cls, SEL sel, Class *owner) {
 }
 
 static Class WABSafeClassNamed(const char *name);
+static BOOL WABCanHook(Class cls, SEL sel);
+static void WABRecordHook(Class cls, SEL sel);
 
-static BOOL WABSwap(const char *className, const char *selName, BOOL allowResolve, id (^make)(IMP orig, SEL sel)) {
-	Class cls = WABSafeClassNamed(className);
+static BOOL WABSwapClass(Class cls, const char *selName, BOOL allowResolve, id (^make)(IMP orig, SEL sel)) {
 	if (!cls) return NO;
 	SEL sel = sel_registerName(selName);
-	Method m = WABFindMethod(cls, sel, NULL);
-	if (!m && allowResolve) m = class_getInstanceMethod(cls, sel);  // lets GPB resolve dynamic accessors
-	if (!m) return NO;
-	IMP orig = method_getImplementation(m);
+	if (!WABCanHook(cls, sel)) return NO;
+	Class owner = Nil;
+	Method method = WABFindMethod(cls, sel, &owner);
+	if (!method && allowResolve && class_getInstanceMethod(cls, sel))
+		method = WABFindMethod(cls, sel, &owner);
+	if (!method) return NO;
+	IMP orig = method_getImplementation(method);
+	if (!orig) return NO;
 	IMP repl = imp_implementationWithBlock(make(orig, sel));
-	if (!class_addMethod(cls, sel, repl, method_getTypeEncoding(m))) method_setImplementation(m, repl);
+	if (!repl) return NO;
+	if (owner == cls) {
+		method_setImplementation(method, repl);
+	} else if (!class_addMethod(cls, sel, repl, method_getTypeEncoding(method))) {
+		imp_removeBlock(repl);
+		return NO;
+	}
+	WABRecordHook(cls, sel);
 	return YES;
+}
+
+static BOOL WABSwap(const char *className, const char *selName, BOOL allowResolve, id (^make)(IMP orig, SEL sel)) {
+	return WABSwapClass(WABSafeClassNamed(className), selName, allowResolve, make);
+}
+
+#pragma mark - Chat bar
+
+static id WABChatBarObject(id target, const char *name) {
+	@try {
+		SEL sel = sel_registerName(name);
+		if ([target respondsToSelector:sel]) return ((id (*)(id, SEL))objc_msgSend)(target, sel);
+	} @catch (id ex) { WABLog("chat bar: %s failed", name); }
+	return nil;
+}
+
+static void WABChatBarUpdate(id target, const char *name) {
+	@try {
+		SEL sel = sel_registerName(name);
+		if ([target respondsToSelector:sel]) ((void (*)(id, SEL))objc_msgSend)(target, sel);
+	} @catch (id ex) { WABLog("chat bar: %s failed", name); }
+}
+
+static void WABUpdateChatBarLayout(id view) {
+	WABChatBarUpdate(view, "invalidateLayout");
+	WABChatBarUpdate(view, "updateHeightImmediately");
+}
+
+static void WABScheduleChatBarRestore(UIView *bar, Class barClass, SEL source) {
+	static char pending;
+	if (!bar) { WABLog("%s chatBar=nil", sel_getName(source)); return; }
+	@try {
+		if (![bar isKindOfClass:barClass]) return;
+		if (objc_getAssociatedObject(bar, &pending)) {
+			WABLog("%s chatBar=%p restore coalesced", sel_getName(source), (__bridge void *)bar);
+			return;
+		}
+		objc_setAssociatedObject(bar, &pending, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	} @catch (id ex) {
+		WABLog("%s chatBar scheduling failed", sel_getName(source));
+		return;
+	}
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@try {
+			BOOL hidden = [bar respondsToSelector:@selector(isHidden)] && bar.isHidden;
+			CGFloat alpha = [bar respondsToSelector:@selector(alpha)] ? bar.alpha : 1.0;
+			if (WAB_DEBUG) WABLog("%s chatBar=%p hidden=%d alpha=%.3f superviewNil=%d", sel_getName(source),
+			                      (__bridge void *)bar, hidden, (double)alpha,
+			                      [bar respondsToSelector:@selector(superview)] && bar.superview == nil);
+			if (hidden && [bar respondsToSelector:@selector(setHidden:)]) bar.hidden = NO;
+			if (alpha < 1.0 && [bar respondsToSelector:@selector(setAlpha:)]) bar.alpha = 1.0;
+			WABUpdateChatBarLayout(bar);
+			id composer = WABChatBarObject(bar, "composerView");
+			if (composer && composer != bar) WABUpdateChatBarLayout(composer);
+			WABChatBarUpdate(bar, "updateVisibleStateOfTextInputModeViews");
+		} @catch (id ex) {
+			WABLog("%s chatBar restore failed", sel_getName(source));
+		} @finally {
+			objc_setAssociatedObject(bar, &pending, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		}
+	});
+}
+
+static void WABInstallChatBarHooks(void) {
+	@try {
+		Class barClass = NSClassFromString(@"WAChatBar");
+		if (!barClass) return;
+		BOOL barHook = WABSwapClass(barClass, "didAppearInViewController:", NO, ^id(IMP orig, SEL sel) {
+			return ^(id self, id controller) {
+				((void (*)(id, SEL, id))orig)(self, sel, controller);
+				WABScheduleChatBarRestore(self, barClass, sel);
+			};
+		});
+		Class controllerClass = NSClassFromString(@"WAChatViewController");
+		BOOL controllerHook = WABSwapClass(controllerClass, "viewDidAppear:", NO, ^id(IMP orig, SEL sel) {
+			return ^(id self, BOOL animated) {
+				((void (*)(id, SEL, BOOL))orig)(self, sel, animated);
+				WABScheduleChatBarRestore(WABChatBarObject(self, "chatBar"), barClass, sel);
+			};
+		});
+		WABLog("chat bar hooks: WAChatBar=%d WAChatViewController=%d", barHook, controllerHook);
+	} @catch (id ex) { WABLog("chat bar hook installation failed"); }
 }
 
 #pragma mark - Class-agnostic sweep
@@ -512,18 +624,21 @@ static BOOL WABSwap(const char *className, const char *selName, BOOL allowResolv
 typedef struct { Class cls; SEL sel; } WABHookKey;
 static WABHookKey gHookedKeys[WAB_MAX_HOOK_KEYS];
 static _Atomic int gHookedKeyCount;
-static _Atomic int gHookInstallCount;
 
-static BOOL WABClaimHook(Class cls, SEL sel) {
-	int n = atomic_load(&gHookedKeyCount);
-	for (int i = 0; i < n; i++)
-		if (gHookedKeys[i].cls == cls && gHookedKeys[i].sel == sel) return NO;
-	if (n >= WAB_MAX_HOOK_KEYS) return NO;
-	gHookedKeys[n].cls = cls;
-	gHookedKeys[n].sel = sel;
-	atomic_store(&gHookedKeyCount, n + 1);
-	atomic_fetch_add(&gHookInstallCount, 1);
+static BOOL WABCanHook(Class cls, SEL sel) {
+	int count = atomic_load(&gHookedKeyCount);
+	if (count >= WAB_MAX_HOOK_KEYS) return NO;
+	for (int index = 0; index < count; index++)
+		if (gHookedKeys[index].cls == cls && gHookedKeys[index].sel == sel) return NO;
 	return YES;
+}
+
+static void WABRecordHook(Class cls, SEL sel) {
+	int count = atomic_load(&gHookedKeyCount);
+	if (count >= WAB_MAX_HOOK_KEYS) return;
+	gHookedKeys[count] = (WABHookKey){cls, sel};
+	atomic_store(&gHookedKeyCount, count + 1);
+	WABLog("hook -[%s %s]", class_getName(cls), sel_getName(sel));
 }
 
 static BOOL WABNameMatchesAny(const char *name, const char *const *pats, size_t n) {
@@ -535,8 +650,9 @@ static BOOL WABNameMatchesAny(const char *name, const char *const *pats, size_t 
 // Kill a method according to its own return type, so the same selector works wherever it lives.
 static BOOL WABKillMethod(Class cls, Method m, BOOL shouldReturn) {
 	SEL sel = method_getName(m);
+	if (!WABCanHook(cls, sel)) return NO;
 	char ret[8] = {0};
-	method_getReturnType(m, ret, sizeof(ret));
+	method_getReturnType(m, ret, sizeof(ret) - 1);
 	IMP repl = NULL;
 	if (ret[0] == 'v') {
 		repl = imp_implementationWithBlock(^(id self) {});
@@ -548,9 +664,9 @@ static BOOL WABKillMethod(Class cls, Method m, BOOL shouldReturn) {
 		WABLog("skipped (return %s): -[%s %s]", ret, class_getName(cls), sel_getName(sel));
 		return NO;
 	}
-	if (!WABClaimHook(cls, sel)) return NO;
+	if (!repl) return NO;
 	method_setImplementation(m, repl);
-	WABLog("hook -[%s %s]", class_getName(cls), sel_getName(sel));
+	WABRecordHook(cls, sel);
 	return YES;
 }
 
@@ -575,6 +691,7 @@ static const char *const kWABReportingClasses[] = {
 // Inspects one class that is already realised. See WABSweepAppImages for how classes are chosen.
 static void WABSweepClass(Class cls) {
 	const char *clsName = class_getName(cls);
+	if (strcmp(clsName, "WABlockScreenshotViewProvider") == 0) return;
 	BOOL reportingClass = WABNameMatchesAny(clsName, kWABReportingClasses,
 	                                         sizeof(kWABReportingClasses) / sizeof(*kWABReportingClasses));
 	unsigned int mcount = 0;
@@ -595,14 +712,16 @@ static void WABSweepClass(Class cls) {
 		    (strcmp(selName, "setOsVersion:") == 0 || strcmp(selName, "setOsBuildNumber:") == 0 ||
 		     strcmp(selName, "setOsVersionString:") == 0)) {
 			BOOL isVersion = strcmp(selName, "setOsBuildNumber:") != 0;
-			if (!WABClaimHook(cls, method_getName(methods[j]))) continue;
 			IMP orig = method_getImplementation(methods[j]);
 			SEL sel = method_getName(methods[j]);
+			if (!orig || !WABCanHook(cls, sel)) continue;
 			NSString *fixed = isVersion ? gFakeVersion : gFakeBuild;
 			IMP repl = imp_implementationWithBlock(^(id self, id value) {
 				((void (*)(id, SEL, id))orig)(self, sel, fixed);
 			});
+			if (!repl) continue;
 			method_setImplementation(methods[j], repl);
+			WABRecordHook(cls, sel);
 			WABLog("hook -[%s %s] -> %s", clsName, selName, fixed.UTF8String);
 		}
 	}
@@ -638,19 +757,6 @@ static uintptr_t WABStripPtr(uintptr_t p) {
 #endif
 }
 
-// 1 = safe to hand to the runtime, 0 = leave alone.
-static int WABRawClassIsSafe(const WABRawClass *raw, int *outSwift) {
-	if (!raw) return 0;
-	uintptr_t bits = raw->bits;
-	int isSwift = (bits & WAB_FAST_IS_SWIFT_MASK) != 0;
-	if (outSwift) *outSwift = isSwift;
-	uintptr_t data = WABStripPtr(bits) & WAB_FAST_DATA_MASK;
-	if (!data) return 0;
-	uint32_t flags = *(const volatile uint32_t *)data;
-	if (flags & WAB_RW_REALIZED) return 1;   // the runtime already did it; nothing will be initialised
-	return isSwift ? 0 : 1;
-}
-
 static const WABRawClass *const *WABClassListForImage(const struct mach_header *mh, size_t *count) {
 	unsigned long size = 0;
 	const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
@@ -664,10 +770,15 @@ static const WABRawClass *const *WABClassListForImage(const struct mach_header *
 // Returns the class only when it is realised (or was safely realised here), otherwise Nil.
 // Never realises a Swift class.
 static Class WABUsableClass(const WABRawClass *raw, int *outSwift) {
-	if (!WABRawClassIsSafe(raw, outSwift)) return Nil;
-	uintptr_t data = WABStripPtr(raw->bits) & WAB_FAST_DATA_MASK;
+	if (!raw) return Nil;
+	uintptr_t bits = raw->bits;
+	int isSwift = (bits & WAB_FAST_IS_SWIFT_MASK) != 0;
+	if (outSwift) *outSwift = isSwift;
+	uintptr_t data = WABStripPtr(bits) & WAB_FAST_DATA_MASK;
+	if (!data) return Nil;
 	uint32_t flags = *(const volatile uint32_t *)data;
 	if (flags & WAB_RW_REALIZED) return (__bridge Class)(void *)raw;
+	if (isSwift) return Nil;
 	// Unrealised plain Objective-C class: class_getName / class_copyMethodList need it realised.
 	// Realising Objective-C runs no Swift metadata code and no +initialize.
 	const char *name = (const char *)WABStripPtr(*(const uintptr_t *)(data + 24));
@@ -701,7 +812,7 @@ static void WABSweepAppImages(void) {
 		swept++;
 	}
 	WABLog("image sweep: %d images, %d objc classes, %d swift (%d unrealised skipped), %d hooks installed",
-	       swept, objcClasses, swiftSeen, swiftSkipped, atomic_load(&gHookInstallCount));
+	       swept, objcClasses, swiftSeen, swiftSkipped, atomic_load(&gHookedKeyCount));
 }
 
 // The explicit hooks below name their classes. Resolve those names through the same classlist
@@ -759,15 +870,15 @@ static void WABInstallExpiryHooks(void) {
 	// The lockout screen: root state 12 -> WAExpiredBuildViewController.
 	WABSwap("WARootViewController", "transitionToExpiredBuildStateIfNeeded", NO, noop0);
 	WABSwap("WARootViewController", "transitionToState:", NO, ^id(IMP orig, SEL sel) {
-		return ^(id self, NSInteger state) {
+		return ^(id self, unsigned long long state) {
 			if (state == 12) return;
-			((void (*)(id, SEL, NSInteger))orig)(self, sel, state);
+			((void (*)(id, SEL, unsigned long long))orig)(self, sel, state);
 		};
 	});
 	WABSwap("WARootViewController", "transitionToState:onLogoutTransitionCompletion:", NO, ^id(IMP orig, SEL sel) {
-		return ^(id self, NSInteger state, id completion) {
+		return ^(id self, unsigned long long state, id completion) {
 			if (state == 12) return;
-			((void (*)(id, SEL, NSInteger, id))orig)(self, sel, state, completion);
+			((void (*)(id, SEL, unsigned long long, id))orig)(self, sel, state, completion);
 		};
 	});
 
@@ -813,8 +924,7 @@ static BOOL WABIsExpirationUI(id vc) {
 static void WABInstallAlertHooks(void) {
 	static BOOL done;
 	if (done) return;
-	done = YES;
-	WABSwap("UIViewController", "presentViewController:animated:completion:", NO, ^id(IMP orig, SEL sel) {
+	done = WABSwap("UIViewController", "presentViewController:animated:completion:", NO, ^id(IMP orig, SEL sel) {
 		return ^(id self, id vc, BOOL animated, id completion) {
 			if (WABIsExpirationUI(vc)) {
 				gSuppressedAlerts++;
@@ -830,7 +940,7 @@ static void WABInstallAlertHooks(void) {
 			((void (*)(id, SEL, id, BOOL, id))orig)(self, sel, vc, animated, completion);
 		};
 	});
-	WABLog("alert hooks installed");
+	WABLog("alert hooks %s", done ? "installed" : "unavailable");
 }
 
 #pragma mark - Deprecated-platform cutoff (the real gate)
@@ -1114,15 +1224,13 @@ static void WABLoadConfig(void) {
 			WABHookExport("METAOSBuildIsAtLeastiOSMajorVersion", (void *)hook_METAOSBuildIsAtLeast, (void **)&orig_METAOSBuildIsAtLeast);
 
 			// Swift `#available` / dyld availability queries coming from the app itself.
-			#define WAB_HOOK_AVAIL(name) do { \
-				void *p = dlsym(RTLD_DEFAULT, name); \
-				if (p) { MSHookFunction(p, (void *)hook_availabilityCheck, (void **)&orig_availabilityCheck); \
-				         WABLog("availability hook: %s @ %p", name, p); } \
-				else WABLog("availability symbol missing: %s", name); \
-			} while (0)
-			WAB_HOOK_AVAIL("_availability_version_check");
-			WAB_HOOK_AVAIL("__availability_version_check");
-
+			void *availability = dlsym(RTLD_DEFAULT, "_availability_version_check");
+			void *alternate = dlsym(RTLD_DEFAULT, "__availability_version_check");
+			if (availability)
+				MSHookFunction(availability, (void *)hook_availabilityCheck, (void **)&orig_availabilityCheck);
+			if (alternate && alternate != availability)
+				MSHookFunction(alternate, (void *)hook_availabilityCheckAlt, (void **)&orig_availabilityCheckAlt);
+			WABLog("availability symbols: _availability_version_check=%p __availability_version_check=%p", availability, alternate);
 
 			// Resolve the protobuf accessors now so the first login is covered; retry once the app is running.
 			WABInstallReportingHooks(YES);
@@ -1133,6 +1241,7 @@ static void WABLoadConfig(void) {
 		WABInstallAlertHooks();
 		WABInstallJailbreakHooks();
 		WABInstallDeprecatedPlatformHook();
+		dispatch_async(dispatch_get_main_queue(), ^{ WABInstallChatBarHooks(); });
 
 		// After launch only: 1.1.0 called objc_getClassList() here, which realises every class
 		// inside dyld init and crashed WhatsApp at pc=0. The explicit hooks above and the alert
