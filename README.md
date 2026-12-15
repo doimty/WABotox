@@ -24,6 +24,25 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
+## 1.1.7
+
+When a chat appears, check its current `WAChatBar` on the main queue at 0, 100, 300 and 600 ms.
+If the bar has no parent or is outside the chat's view hierarchy, add it back to the chat view.
+Ask WhatsApp to recalculate the layout first. Fallback constraints pin the bar to both sides and
+the safe-area bottom, using its intrinsic height, frame or last known height. They yield to native
+constraints and allow the bar to move above the keyboard.
+
+Ignore `setHidden:YES` only for the current bar while its chat is visible. Leaving the chat records
+the height and cancels pending checks. On return, if the keyboard is hidden and no responder has
+focus, briefly focus `composerView.textView` to trigger keyboard layout. Release that focus on the
+next main-queue turn or when leaving the chat, whichever comes first. This happens at most once
+per return. Recovery leaves existing focus and private Swift `visibilityState` fields alone.
+
+On device, open the profile and return directly, then repeat after using the keyboard. Check that
+the bar stays visible in both cases, a closed keyboard stays closed, and leaving again immediately
+does not bring the bar or keyboard onto the next page. With `WAB_DEBUG=1`, `chat bar:` lines show
+layout, suppressed hides and temporary focus changes.
+
 ## 1.1.6
 
 Restore `WAChatBar` visibility and layout when returning to a chat without changing keyboard focus.
@@ -94,7 +113,7 @@ Release builds write no log. For debugging, build with `make package WAB_DEBUG=1
 Expected first lines:
 
 ```
----- WABotox 1.1.6 loaded (pid 1234) ----
+---- WABotox 1.1.7 loaded (pid 1234) ----
 bundle /private/var/containers/Bundle/Application/<UUID>/WhatsApp.app | real 15.1.1 -> reporting 27.2.1 (24B156), spoof 1
 hook -[WARootViewController isBuildExpired]
 ...
