@@ -40,7 +40,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.1.5"
+#define WAB_TWEAK_VERSION "1.1.6"
 #endif
 
 #ifndef WAB_VERSION
@@ -833,6 +833,69 @@ static void WABInstallAlertHooks(void) {
 	WABLog("alert hooks installed");
 }
 
+#pragma mark - Chat input bar recovery
+
+static BOOL WABViewTreeHasInputFirstResponder(UIView *view) {
+	if (!view || ![view respondsToSelector:@selector(isFirstResponder)]) return NO;
+	if ([view isFirstResponder])
+		return [view respondsToSelector:@selector(conformsToProtocol:)] &&
+		       [view conformsToProtocol:@protocol(UIKeyInput)];
+	if (![view respondsToSelector:@selector(subviews)]) return NO;
+	for (UIView *subview in [view subviews])
+		if (WABViewTreeHasInputFirstResponder(subview)) return YES;
+	return NO;
+}
+
+static void WABRestoreChatInputAccessoryView(id controller) {
+	@try {
+		if (!controller || ![controller respondsToSelector:@selector(class)] ||
+		    ![controller respondsToSelector:@selector(isBeingDismissed)] ||
+		    ![controller respondsToSelector:@selector(isMovingFromParentViewController)] ||
+		    ![controller respondsToSelector:@selector(view)] ||
+		    ![controller respondsToSelector:@selector(inputAccessoryView)] ||
+		    ![controller respondsToSelector:@selector(becomeFirstResponder)] ||
+		    ![controller respondsToSelector:@selector(reloadInputViews)]) return;
+
+		NSString *className = NSStringFromClass([controller class]);
+		if (![className containsString:@"Chat"] || [className containsString:@"ChatList"] ||
+		    [className containsString:@"Chats"] || [controller isBeingDismissed] ||
+		    [controller isMovingFromParentViewController]) return;
+
+		UIView *view = [controller view];
+		if (!view || ![view respondsToSelector:@selector(window)]) return;
+		UIWindow *window = view.window;
+		UIView *accessory = [controller inputAccessoryView];
+		if (!window || !accessory || ![accessory respondsToSelector:@selector(setHidden:)]) return;
+
+		[accessory setHidden:NO];
+		if ([accessory respondsToSelector:@selector(alpha)] &&
+		    [accessory respondsToSelector:@selector(setAlpha:)] && [accessory alpha] < 1.0)
+			[accessory setAlpha:1.0];
+
+		if (!WABViewTreeHasInputFirstResponder(window)) {
+			[controller becomeFirstResponder];
+			[controller reloadInputViews];
+		}
+	} @catch (id ex) {}
+}
+
+static void WABInstallChatInputBarHooks(void) {
+	static BOOL done;
+	if (done) return;
+	done = YES;
+	WABSwap("UIViewController", "viewDidAppear:", NO, ^id(IMP orig, SEL sel) {
+		return ^(id self, BOOL animated) {
+			@try {
+				((void (*)(id, SEL, BOOL))orig)(self, sel, animated);
+				dispatch_async(dispatch_get_main_queue(), ^{
+					WABRestoreChatInputAccessoryView(self);
+				});
+			} @catch (id ex) {}
+		};
+	});
+	WABLog("chat input bar hooks installed");
+}
+
 #pragma mark - Deprecated-platform cutoff (the real gate)
 
 // Empirically established on WhatsApp 26.46.74 / iOS 15.1.1:
@@ -1131,6 +1194,7 @@ static void WABLoadConfig(void) {
 		}
 		WABInstallExpiryHooks();
 		WABInstallAlertHooks();
+		WABInstallChatInputBarHooks();
 		WABInstallJailbreakHooks();
 		WABInstallDeprecatedPlatformHook();
 
