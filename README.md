@@ -24,13 +24,20 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
+## 1.1.9
+
+Restore the 1.1.7 safe-area bottom pin at priority 749. Raise the `WAChatBar` bottom limit
+(`bottom <= keyboardLayoutGuide.topAnchor`) from 750 to 751 so it wins over a competing
+priority-750 bottom pin while still yielding to required constraints.
+
+On device, return from a profile with the keyboard closed and check that the bar stays visible.
+Tap the input field, switch keyboards and drag the keyboard down. Check that the bar follows
+the keyboard and returns to the safe-area bottom without a gap.
+
 ## 1.1.8
 
-The remounted `WAChatBar` uses one bottom constraint tied to `keyboardLayoutGuide.topAnchor`.
-UIKit moves the bar with the docked keyboard and returns it to the safe-area bottom on dismissal.
-
-On device, return from a profile, tap the restored input field, switch keyboards and drag the
-keyboard down. Check that the bar stays above the keyboard and returns to the bottom without a gap.
+Tying the remounted `WAChatBar` only to `keyboardLayoutGuide.topAnchor` regressed bar
+visibility on device even with the keyboard closed.
 
 ## 1.1.7
 
@@ -121,7 +128,7 @@ Release builds write no log. For debugging, build with `make package WAB_DEBUG=1
 Expected first lines:
 
 ```
----- WABotox 1.1.8 loaded (pid 1234) ----
+---- WABotox 1.1.9 loaded (pid 1234) ----
 bundle /private/var/containers/Bundle/Application/<UUID>/WhatsApp.app | real 15.1.1 -> reporting 27.2.1 (24B156), spoof 1
 hook -[WARootViewController isBuildExpired]
 ...

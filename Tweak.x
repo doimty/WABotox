@@ -41,7 +41,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.1.8"
+#define WAB_TWEAK_VERSION "1.1.9"
 #endif
 
 #ifndef WAB_VERSION
@@ -624,15 +624,20 @@ static void WABPinChatBar(WABChatBarState *state, UIView *bar, UIView *root) {
 	bar.translatesAutoresizingMaskIntoConstraints = NO;
 	CGFloat height = WABChatBarHeight(bar, state.lastHeight);
 	if (!state.pins) {
-		NSLayoutYAxisAnchor *bottomAnchor = [root respondsToSelector:@selector(keyboardLayoutGuide)]
-			? root.keyboardLayoutGuide.topAnchor : root.safeAreaLayoutGuide.bottomAnchor;
-		NSLayoutConstraint *leading = [bar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor];
-		NSLayoutConstraint *trailing = [bar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor];
-		NSLayoutConstraint *bottom = [bar.bottomAnchor constraintEqualToAnchor:bottomAnchor];
-		leading.priority = trailing.priority = bottom.priority = UILayoutPriorityDefaultHigh - 1;
+		NSMutableArray<NSLayoutConstraint *> *pins = [NSMutableArray arrayWithObjects:
+			[bar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+			[bar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+			[bar.bottomAnchor constraintEqualToAnchor:root.safeAreaLayoutGuide.bottomAnchor], nil];
+		for (NSLayoutConstraint *pin in pins) pin.priority = UILayoutPriorityDefaultHigh - 1;
+		if ([root respondsToSelector:@selector(keyboardLayoutGuide)]) {
+			NSLayoutConstraint *keyboard = [bar.bottomAnchor constraintLessThanOrEqualToAnchor:root.keyboardLayoutGuide.topAnchor];
+			keyboard.priority = UILayoutPriorityDefaultHigh + 1;
+			[pins addObject:keyboard];
+		}
 		NSLayoutConstraint *fallback = [bar.heightAnchor constraintEqualToConstant:height];
 		fallback.priority = UILayoutPriorityDefaultLow - 1;
-		state.pins = @[leading, trailing, bottom, fallback];
+		[pins addObject:fallback];
+		state.pins = pins;
 	} else {
 		state.pins.lastObject.constant = height;
 	}
