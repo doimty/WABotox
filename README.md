@@ -24,6 +24,23 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
+## 1.2.0
+
+Rewrite of the `WAChatBar` recovery. `WAChatBar` is a `WADraggableInputView`: WhatsApp moves it
+itself from its own keyboard observer (`bottomInset`, `keyboardState`) through its own constraints.
+1.1.6-1.1.9 re-added a detached bar with tweak-owned Auto Layout pins and a temporary focus cycle,
+so two layout systems fought over the bar and opening the keyboard left a blank input bar.
+
+1.2.0 removes the tweak pins, the temporary focus and the `setHidden:` override. While the chat is
+healthy (and again when leaving it) the tweak records the bar's parent, z-order and the exact
+`NSLayoutConstraint` objects WhatsApp attached to it. On return, if the bar was detached, it is put
+back in the same parent and those same constraints are reactivated, so WhatsApp's own keyboard code
+keeps driving them. Then WhatsApp is asked to recompute width, bottom inset and height.
+
+On device: open a contact's info page and return, with and without the keyboard used before. The
+bar should stay, and tapping it should raise the keyboard with the bar on top, not blank. With
+`WAB_DEBUG=1`, look for `chat bar: snapshot` and `chat bar: remounted ... constraints=N/M`.
+
 ## 1.1.9
 
 Restore the 1.1.7 safe-area bottom pin at priority 749. Raise the `WAChatBar` bottom limit

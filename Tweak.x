@@ -41,7 +41,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.1.9"
+#define WAB_TWEAK_VERSION "1.2.0"
 #endif
 
 #ifndef WAB_VERSION
@@ -539,14 +539,22 @@ static BOOL WABSwap(const char *className, const char *selName, BOOL allowResolv
 
 #pragma mark - Chat bar
 
+// 1.2.0: WAChatBar is a WADraggableInputView. WhatsApp positions it itself: its keyboard observer
+// updates bottomInset/keyboardState and drives the bar's own constraints. 1.1.6-1.1.9 re-added a
+// detached bar with tweak-owned Auto Layout pins and a fake focus cycle, so two layout systems
+// fought over the bar and the keyboard left a blank bar. Now the tweak only snapshots the bar's
+// own parent and constraints while the chat is healthy, and on return puts back exactly those
+// (the same NSLayoutConstraint objects WhatsApp keeps and edits), then asks WhatsApp to relayout.
+
 @interface WABChatBarState : NSObject
 @property (nonatomic, weak) UIViewController *controller;
 @property (nonatomic, weak) UIView *bar;
 @property (nonatomic, strong) NSObject *appearance;
-@property (nonatomic) BOOL needsResponderCycle;
-@property (nonatomic, weak) UITextView *temporaryResponder;
-@property (nonatomic) CGFloat lastHeight;
-@property (nonatomic, copy) NSArray<NSLayoutConstraint *> *pins;
+@property (nonatomic, weak) UIView *homeSuperview;
+@property (nonatomic) NSUInteger homeIndex;
+@property (nonatomic) BOOL homeTranslates;
+@property (nonatomic) CGRect homeFrame;
+@property (nonatomic, copy) NSArray<NSLayoutConstraint *> *homeConstraints;
 @end
 
 @implementation WABChatBarState
@@ -562,11 +570,6 @@ static id WABChatBarObject(id target, const char *name) {
 	return nil;
 }
 
-static BOOL WABChatBarFlag(id target, const char *name, BOOL fallback) {
-	SEL sel = sel_registerName(name);
-	return [target respondsToSelector:sel] ? ((BOOL (*)(id, SEL))objc_msgSend)(target, sel) : fallback;
-}
-
 static void WABChatBarUpdate(id target, const char *name) {
 	@try {
 		SEL sel = sel_registerName(name);
@@ -574,9 +577,9 @@ static void WABChatBarUpdate(id target, const char *name) {
 	} @catch (id ex) { WABLog("chat bar: %s failed", name); }
 }
 
-static void WABUpdateChatBarLayout(id view) {
-	WABChatBarUpdate(view, "invalidateLayout");
-	WABChatBarUpdate(view, "updateHeightImmediately");
+static UIView *WABChatRoot(UIViewController *controller) {
+	UIView *root = WABChatBarObject(controller, "viewIfLoaded");
+	return [root isKindOfClass:[UIView class]] ? root : nil;
 }
 
 static UIView *WABVisibleChatRoot(WABChatBarState *state) {
@@ -585,15 +588,9 @@ static UIView *WABVisibleChatRoot(WABChatBarState *state) {
 	    controller.presentedViewController) return nil;
 	UINavigationController *navigation = controller.navigationController;
 	if (navigation && navigation.visibleViewController != controller) return nil;
-	UIView *root = WABChatBarObject(controller, "viewIfLoaded");
-	if (![root isKindOfClass:[UIView class]] || !root.window || root.hidden || root.alpha <= 0.01) return nil;
+	UIView *root = WABChatRoot(controller);
+	if (!root.window || root.hidden || root.alpha <= 0.01) return nil;
 	return root;
-}
-
-static void WABRemoveChatBarPins(WABChatBarState *state) {
-	if (!state.pins) return;
-	[NSLayoutConstraint deactivateConstraints:state.pins];
-	state.pins = nil;
 }
 
 static UIView *WABCurrentChatBar(WABChatBarState *state, Class barClass) {
@@ -602,115 +599,92 @@ static UIView *WABCurrentChatBar(WABChatBarState *state, Class barClass) {
 	id owner = WABChatBarObject(bar, "owningViewController");
 	if (owner && owner != state.controller) return nil;
 	if (state.bar != bar) {
-		WABRemoveChatBarPins(state);
-		state.lastHeight = 0;
 		state.bar = bar;
-		objc_setAssociatedObject(bar, &gChatBarStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		state.homeSuperview = nil;
+		state.homeConstraints = nil;
 	}
 	return bar;
 }
 
-static CGFloat WABChatBarHeight(UIView *bar, CGFloat lastHeight) {
-	CGFloat height = [bar respondsToSelector:@selector(intrinsicContentSize)] ? bar.intrinsicContentSize.height : 0;
-	if (isfinite(height) && height > 0) return height;
-	height = bar.frame.size.height;
-	if (isfinite(height) && height > 0) return height;
-	return lastHeight > 0 ? lastHeight : 44;
+static BOOL WABConstraintTouches(NSLayoutConstraint *constraint, UIView *bar) {
+	return constraint.firstItem == bar || constraint.secondItem == bar;
 }
 
-static void WABPinChatBar(WABChatBarState *state, UIView *bar, UIView *root) {
-	if (bar.superview != root || ![bar respondsToSelector:@selector(setTranslatesAutoresizingMaskIntoConstraints:)] ||
-	    ![root respondsToSelector:@selector(safeAreaLayoutGuide)]) return;
-	bar.translatesAutoresizingMaskIntoConstraints = NO;
-	CGFloat height = WABChatBarHeight(bar, state.lastHeight);
-	if (!state.pins) {
-		NSMutableArray<NSLayoutConstraint *> *pins = [NSMutableArray arrayWithObjects:
-			[bar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
-			[bar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-			[bar.bottomAnchor constraintEqualToAnchor:root.safeAreaLayoutGuide.bottomAnchor], nil];
-		for (NSLayoutConstraint *pin in pins) pin.priority = UILayoutPriorityDefaultHigh - 1;
-		if ([root respondsToSelector:@selector(keyboardLayoutGuide)]) {
-			NSLayoutConstraint *keyboard = [bar.bottomAnchor constraintLessThanOrEqualToAnchor:root.keyboardLayoutGuide.topAnchor];
-			keyboard.priority = UILayoutPriorityDefaultHigh + 1;
-			[pins addObject:keyboard];
-		}
-		NSLayoutConstraint *fallback = [bar.heightAnchor constraintEqualToConstant:height];
-		fallback.priority = UILayoutPriorityDefaultLow - 1;
-		[pins addObject:fallback];
-		state.pins = pins;
-	} else {
-		state.pins.lastObject.constant = height;
+// Remember where WhatsApp itself put the bar: parent, z-order and every constraint (on the bar or
+// any ancestor up to the chat root) that references it.
+static void WABSnapshotChatBarHome(WABChatBarState *state, UIView *bar, UIView *root) {
+	UIView *parent = bar.superview;
+	if (!parent || !root || !(parent == root || [parent isDescendantOfView:root])) return;
+	NSMutableArray<NSLayoutConstraint *> *found = [NSMutableArray array];
+	for (NSLayoutConstraint *c in bar.constraints)
+		if (c.isActive && WABConstraintTouches(c, bar)) [found addObject:c];
+	for (UIView *view = parent; view; view = view.superview) {
+		for (NSLayoutConstraint *c in view.constraints)
+			if (c.isActive && WABConstraintTouches(c, bar) && ![found containsObject:c]) [found addObject:c];
+		if (view == root) break;
 	}
-	[NSLayoutConstraint activateConstraints:state.pins];
+	state.homeSuperview = parent;
+	state.homeIndex = [parent.subviews indexOfObject:bar];
+	state.homeTranslates = bar.translatesAutoresizingMaskIntoConstraints;
+	state.homeFrame = bar.frame;
+	state.homeConstraints = found;
+	if (WAB_DEBUG) WABLog("chat bar: snapshot parent=%p index=%lu translates=%d constraints=%lu frame=%s",
+	                      (__bridge void *)parent, (unsigned long)state.homeIndex, state.homeTranslates,
+	                      (unsigned long)found.count, NSStringFromCGRect(bar.frame).UTF8String);
 }
 
-static BOOL WABHasFirstResponder(UIView *view) {
-	if (view.isFirstResponder) return YES;
-	for (UIView *child in view.subviews)
-		if (WABHasFirstResponder(child)) return YES;
+static BOOL WABItemInTree(id item, UIView *root) {
+	if (!item) return YES;
+	if ([item isKindOfClass:[UIView class]]) return item == root || [(UIView *)item isDescendantOfView:root];
+	if ([item isKindOfClass:[UILayoutGuide class]]) {
+		UIView *owner = ((UILayoutGuide *)item).owningView;
+		return owner && (owner == root || [owner isDescendantOfView:root] || [root isDescendantOfView:owner]);
+	}
 	return NO;
 }
 
-static void WABReleaseTemporaryResponder(WABChatBarState *state) {
-	UITextView *textView = state.temporaryResponder;
-	state.temporaryResponder = nil;
-	if (!textView.isFirstResponder) return;
-	BOOL resigned = [textView resignFirstResponder];
-	WABLog("chat bar: temporary responder resigned=%d", resigned);
-}
-
-static void WABRefreshChatBarResponder(WABChatBarState *state, UIView *bar, id composer) {
-	if (!state.needsResponderCycle || !state.appearance || !bar.window.isKeyWindow) return;
-	UITextView *textView = WABChatBarObject(composer, "textView") ?: WABChatBarObject(bar, "textView");
-	if (![textView isKindOfClass:[UITextView class]] || textView.window != bar.window || ![textView isDescendantOfView:bar]) return;
-	state.needsResponderCycle = NO;
-	if (!textView.isEditable || !WABChatBarFlag(bar, "isTextInputEnabled", YES) ||
-	    WABChatBarObject(bar, "currentFirstResponder") || WABChatBarFlag(bar, "textViewFirstResponder", NO) ||
-	    WABChatBarFlag(bar, "isKeyboardVisible", NO) || state.controller.isFirstResponder || WABHasFirstResponder(bar.window)) {
-		WABLog("chat bar: skipped temporary focus, input disabled or focus already active");
-		return;
-	}
-	if (!textView.canBecomeFirstResponder || ![textView becomeFirstResponder]) return;
-	state.temporaryResponder = textView;
-	WABLog("chat bar: acquired temporary focus");
-	dispatch_async(dispatch_get_main_queue(), ^{
-		@try {
-			if (state.temporaryResponder == textView) WABReleaseTemporaryResponder(state);
-		} @catch (id ex) { WABLog("chat bar: releasing temporary focus failed"); }
-	});
+static void WABRemountChatBar(WABChatBarState *state, UIView *bar, UIView *root) {
+	UIView *parent = state.homeSuperview;
+	if (!parent || !(parent == root || [parent isDescendantOfView:root])) parent = root;
+	NSUInteger index = MIN(state.homeIndex, parent.subviews.count);
+	[parent insertSubview:bar atIndex:index];
+	bar.translatesAutoresizingMaskIntoConstraints = state.homeConstraints.count ? state.homeTranslates : YES;
+	NSMutableArray<NSLayoutConstraint *> *revive = [NSMutableArray array];
+	UIView *tree = root.window ?: root;
+	for (NSLayoutConstraint *c in state.homeConstraints)
+		if (!c.isActive && WABItemInTree(c.firstItem, tree) && WABItemInTree(c.secondItem, tree)) [revive addObject:c];
+	@try { [NSLayoutConstraint activateConstraints:revive]; }
+	@catch (id ex) { WABLog("chat bar: reactivating constraints failed"); }
+	if (!state.homeConstraints.count && !CGRectIsEmpty(state.homeFrame)) bar.frame = state.homeFrame;
+	WABLog("chat bar: remounted parent=%p index=%lu constraints=%lu/%lu", (__bridge void *)parent,
+	       (unsigned long)index, (unsigned long)revive.count, (unsigned long)state.homeConstraints.count);
 }
 
 static void WABRestoreChatBar(WABChatBarState *state, Class barClass, int delay) {
 	UIView *root = WABVisibleChatRoot(state);
 	if (!root) return;
 	UIView *bar = WABCurrentChatBar(state, barClass);
-	if (!bar) { WABLog("chat bar: %dms no current bar", delay); return; }
-	if (bar == root || ![bar respondsToSelector:@selector(isDescendantOfView:)] || [root isDescendantOfView:bar]) return;
+	if (!bar || bar == root || [root isDescendantOfView:bar]) return;
 	BOOL detached = !bar.superview || ![bar isDescendantOfView:root];
-	if (WAB_DEBUG) WABLog("chat bar: %dms bar=%p parent=%p detached=%d hidden=%d alpha=%.2f frame=%s visibilityState=%p",
-	                      delay, (__bridge void *)bar, (__bridge void *)bar.superview, detached, bar.hidden, (double)bar.alpha,
-	                      NSStringFromCGRect(bar.frame).UTF8String, (__bridge void *)WABChatBarObject(bar, "visibilityState"));
-	if (state.pins && (bar.superview != root || state.pins.firstObject.secondItem != root)) WABRemoveChatBarPins(state);
-	if (detached) {
-		if (![root respondsToSelector:@selector(addSubview:)]) return;
-		[root addSubview:bar];
-		WABChatBarUpdate(bar, "updateInitialWidth");
-		WABChatBarUpdate(bar, "updateBottomInset");
+	if (WAB_DEBUG) WABLog("chat bar: %dms bar=%p parent=%p detached=%d hidden=%d alpha=%.2f frame=%s",
+	                      delay, (__bridge void *)bar, (__bridge void *)bar.superview, detached, bar.hidden,
+	                      (double)bar.alpha, NSStringFromCGRect(bar.frame).UTF8String);
+	if (!detached && !bar.hidden && bar.alpha > 0.01 && CGRectIntersectsRect(root.bounds, [bar convertRect:bar.bounds toView:root])) {
+		WABSnapshotChatBarHome(state, bar, root);
+		return;
 	}
-	if ((bar.hidden || detached || delay == 0) && [bar respondsToSelector:@selector(setHidden:)]) bar.hidden = NO;
-	if (bar.alpha < 1.0 && [bar respondsToSelector:@selector(setAlpha:)]) bar.alpha = 1.0;
-	WABUpdateChatBarLayout(bar);
-	id composer = WABChatBarObject(bar, "composerView");
-	if (composer && composer != bar) WABUpdateChatBarLayout(composer);
+	if (detached) WABRemountChatBar(state, bar, root);
+	if (bar.hidden) bar.hidden = NO;
+	if (bar.alpha < 1.0) bar.alpha = 1.0;
+	// Let WhatsApp recompute width, keyboard inset and height with its own code.
+	WABChatBarUpdate(bar, "updateInitialWidth");
+	WABChatBarUpdate(bar, "updateBottomInset");
+	WABChatBarUpdate(bar, "invalidateLayout");
+	WABChatBarUpdate(bar, "setNeedsUpdateHeight");
 	WABChatBarUpdate(bar, "updateVisibleStateOfTextInputModeViews");
-	WABChatBarUpdate(bar, "setNeedsUpdateConstraints");
-	WABChatBarUpdate(root, "layoutIfNeeded");
-	if (bar.superview == root && (detached || state.pins || !CGRectIntersectsRect(root.bounds, bar.frame))) {
-		WABPinChatBar(state, bar, root);
-		WABChatBarUpdate(root, "layoutIfNeeded");
-		if (WAB_DEBUG) WABLog("chat bar: %dms pinned frame=%s", delay, NSStringFromCGRect(bar.frame).UTF8String);
-	}
-	WABRefreshChatBarResponder(state, bar, composer);
+	[bar setNeedsUpdateConstraints];
+	[root setNeedsLayout];
+	[root layoutIfNeeded];
 }
 
 static void WABChatBarWillDisappear(UIViewController *controller, UIView *bar) {
@@ -719,13 +693,9 @@ static void WABChatBarWillDisappear(UIViewController *controller, UIView *bar) {
 		WABChatBarState *state = objc_getAssociatedObject(controller, &gChatBarStateKey);
 		if (!state || (bar && bar != state.bar)) return;
 		state.appearance = nil;
-		state.needsResponderCycle = YES;
-		WABReleaseTemporaryResponder(state);
-		bar = state.bar;
-		CGFloat height = bar.frame.size.height;
-		if (isfinite(height) && height > 0) state.lastHeight = height;
-		if (WAB_DEBUG) WABLog("chat bar: leaving bar=%p parent=%p hidden=%d height=%.1f", (__bridge void *)bar,
-		                      (__bridge void *)bar.superview, bar.hidden, (double)state.lastHeight);
+		UIView *current = state.bar;
+		UIView *root = WABChatRoot(controller);
+		if (current.superview && root && [current isDescendantOfView:root]) WABSnapshotChatBarHome(state, current, root);
 	} @catch (id ex) { WABLog("chat bar: recording departure failed"); }
 }
 
@@ -743,7 +713,7 @@ static void WABScheduleChatBarRestore(UIViewController *controller, UIView *bar,
 		WABCurrentChatBar(state, barClass);
 		NSObject *appearance = [NSObject new];
 		state.appearance = appearance;
-		static const int delays[] = {0, 100, 300, 600};
+		static const int delays[] = {0, 250};
 		for (size_t index = 0; index < sizeof(delays) / sizeof(*delays); index++) {
 			int delay = delays[index];
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -772,20 +742,6 @@ static void WABInstallChatBarHooks(void) {
 				((void (*)(id, SEL, id))orig)(self, sel, controller);
 			};
 		});
-		BOOL hiddenHook = WABSwapClass(barClass, "setHidden:", NO, ^id(IMP orig, SEL sel) {
-			return ^(id self, BOOL hidden) {
-				@try {
-					if (hidden && [NSThread isMainThread]) {
-						WABChatBarState *state = objc_getAssociatedObject(self, &gChatBarStateKey);
-						if (state.bar == self && WABVisibleChatRoot(state) && WABChatBarObject(state.controller, "chatBar") == self) {
-							WABLog("chat bar: ignored setHidden:YES bar=%p", (__bridge void *)self);
-							return;
-						}
-					}
-				} @catch (id ex) { WABLog("chat bar: visibility check failed"); }
-				((void (*)(id, SEL, BOOL))orig)(self, sel, hidden);
-			};
-		});
 		BOOL controllerHook = WABSwapClass(controllerClass, "viewDidAppear:", NO, ^id(IMP orig, SEL sel) {
 			return ^(id self, BOOL animated) {
 				((void (*)(id, SEL, BOOL))orig)(self, sel, animated);
@@ -798,8 +754,8 @@ static void WABInstallChatBarHooks(void) {
 				((void (*)(id, SEL, BOOL))orig)(self, sel, animated);
 			};
 		});
-		WABLog("chat bar hooks: WAChatBar=%d leaving=%d setHidden=%d WAChatViewController=%d leaving=%d",
-		       barHook, leavingHook, hiddenHook, controllerHook, controllerLeavingHook);
+		WABLog("chat bar hooks: WAChatBar=%d leaving=%d WAChatViewController=%d leaving=%d",
+		       barHook, leavingHook, controllerHook, controllerLeavingHook);
 	} @catch (id ex) { WABLog("chat bar hook installation failed"); }
 }
 
