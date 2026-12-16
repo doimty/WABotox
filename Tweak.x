@@ -41,7 +41,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.2.2"
+#define WAB_TWEAK_VERSION "1.2.3"
 #endif
 
 #ifndef WAB_VERSION
@@ -1280,6 +1280,27 @@ static BOOL WABIsExpirationUI(id vc) {
 	return WABStringLooksDeprecated(title) || WABStringLooksDeprecated(message);
 }
 
+
+// Crash report 2026-12-16 (iOS 15.1.1): SIGABRT "unrecognized selector" inside WhatsApp's MetricKit
+// subscriber, called from -[MXMetricManager _checkAndDeliverMetricReports]. The availability cap
+// (15.5) is above the real OS, so WhatsApp's iOS 15.2+ MetricKit branches run and message APIs
+// that 15.1 does not have. MetricKit only feeds WhatsApp's own performance telemetry, so while the
+// real OS is below the cap the app is simply not subscribed and no payload is ever delivered.
+static void WABInstallMetricKitGuard(void) {
+	static BOOL done;
+	if (done) return;
+	NSOperatingSystemVersion real = [[NSProcessInfo processInfo] operatingSystemVersion];
+	if (real.majorVersion > WAB_AVAIL_CAP_MAJOR ||
+	    (real.majorVersion == WAB_AVAIL_CAP_MAJOR && real.minorVersion >= WAB_AVAIL_CAP_MINOR)) { done = YES; return; }
+	if (!objc_getClass("MXMetricManager")) return;
+	done = WABSwap("MXMetricManager", "addSubscriber:", NO, ^id(IMP orig, SEL sel) {
+		return ^(id self, id subscriber) {
+			WABLog("MetricKit subscriber dropped: %s", subscriber ? class_getName(object_getClass(subscriber)) : "nil");
+		};
+	});
+	WABLog("MetricKit guard %s", done ? "installed" : "unavailable");
+}
+
 static void WABInstallAlertHooks(void) {
 	static BOOL done;
 	if (done) return;
@@ -1599,9 +1620,10 @@ static void WABLoadConfig(void) {
 		}
 		WABInstallExpiryHooks();
 		WABInstallAlertHooks();
+		WABInstallMetricKitGuard();
 		WABInstallJailbreakHooks();
 		WABInstallDeprecatedPlatformHook();
-		dispatch_async(dispatch_get_main_queue(), ^{ WABInstallChatBarHooks(); });
+		dispatch_async(dispatch_get_main_queue(), ^{ WABInstallMetricKitGuard(); WABInstallChatBarHooks(); });
 
 		// After launch only: 1.1.0 called objc_getClassList() here, which realises every class
 		// inside dyld init and crashed WhatsApp at pc=0. The explicit hooks above and the alert

@@ -24,6 +24,15 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
+## 1.2.3
+
+Fixes an occasional crash on iOS 15.1 (`EXC_CRASH` / `SIGABRT`, unrecognized selector) inside
+WhatsApp's MetricKit subscriber, raised from `-[MXMetricManager _checkAndDeliverMetricReports]`.
+The availability cap (15.5) is above the real OS, so WhatsApp's iOS 15.2+ MetricKit code runs and
+calls APIs 15.1 lacks. While the real OS is below the cap, `-[MXMetricManager addSubscriber:]` is a
+no-op inside WhatsApp, so no metric payload is delivered. This only affects WhatsApp's own
+performance telemetry.
+
 ## 1.2.2
 
 Root cause found from the 1.2.1 device log. WhatsApp pins `WAChatBar.bottom` to
