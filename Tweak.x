@@ -36,12 +36,16 @@
 #import <ptrauth.h>
 #endif
 
+#ifndef WAB_UI_CAP_26
+#define WAB_UI_CAP_26 0
+#endif
+
 #ifndef WAB_DEBUG
 #define WAB_DEBUG 0
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.2.0"
+#define WAB_TWEAK_VERSION "1.2.1"
 #endif
 
 #ifndef WAB_VERSION
@@ -402,7 +406,28 @@ static BOOL WABHookExport(const char *symbol, void *replacement, void **orig) {
 	return %orig;
 }
 - (BOOL)isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion)version {
-	if (WAB_FROM_APP()) return WABCompare(gFake, version) != NSOrderedAscending;
+	if (WAB_FROM_APP()) {
+#if WAB_UI_CAP_26
+		// Diagnostic: questions about iOS 26+ get the real answer, so WhatsApp does not take
+		// iOS 26-only UI paths (floating composer etc.) on an old OS.
+		if (version.majorVersion >= 26) {
+			BOOL real = %orig;
+			static atomic_int n;
+			if (atomic_fetch_add(&n, 1) < 40) WABLog("osAtLeast(%ld.%ld) real=%d (cap26)", (long)version.majorVersion, (long)version.minorVersion, real);
+			return real;
+		}
+#endif
+		BOOL r = WABCompare(gFake, version) != NSOrderedAscending;
+		if (version.majorVersion >= 16) {
+			static atomic_int m;
+			if (atomic_fetch_add(&m, 1) < 60) {
+				Dl_info info; const char *img = "?"; void *ra = __builtin_return_address(0);
+				if (dladdr(ra, &info) && info.dli_fname) { const char *sl = strrchr(info.dli_fname, '/'); img = sl ? sl + 1 : info.dli_fname; }
+				WABLog("osAtLeast(%ld.%ld) -> %d from %s", (long)version.majorVersion, (long)version.minorVersion, r, img);
+			}
+		}
+		return r;
+	}
 	return %orig;
 }
 %end
@@ -660,9 +685,59 @@ static void WABRemountChatBar(WABChatBarState *state, UIView *bar, UIView *root)
 	       (unsigned long)index, (unsigned long)revive.count, (unsigned long)state.homeConstraints.count);
 }
 
+
+static void WABDumpView(const char *tag, UIView *v) {
+	if (!v) { WABLog("  %s: nil", tag); return; }
+	CGRect inWin = v.window ? [v convertRect:v.bounds toView:nil] : CGRectNull;
+	WABLog("  %s: %s %p super=%s win=%d hidden=%d alpha=%.2f frame=%s inWin=%s tf=%d tamic=%d layerHidden=%d",
+	       tag, class_getName(object_getClass(v)), (__bridge void *)v, v.superview ? class_getName(object_getClass(v.superview)) : "nil",
+	       v.window != nil, v.hidden, (double)v.alpha, NSStringFromCGRect(v.frame).UTF8String, NSStringFromCGRect(inWin).UTF8String,
+	       !CGAffineTransformIsIdentity(v.transform), v.translatesAutoresizingMaskIntoConstraints, v.layer.hidden);
+}
+
+static void WABDumpIvars(const char *tag, id obj) {
+	if (!obj) return;
+	unsigned int count = 0;
+	Ivar *ivars = class_copyIvarList(object_getClass(obj), &count);
+	for (unsigned int i = 0; i < count; i++) {
+		ptrdiff_t off = ivar_getOffset(ivars[i]);
+		const unsigned char *b = (const unsigned char *)(__bridge void *)obj + off;
+		WABLog("  %s.%s @%ld = %02x %02x %02x %02x %02x %02x %02x %02x", tag, ivar_getName(ivars[i]), (long)off,
+		       b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+	}
+	free(ivars);
+}
+
+static void WABDumpChatBar(const char *why, UIViewController *controller, UIView *bar) {
+	if (!WAB_DEBUG) return;
+	@try {
+		if (!bar) bar = WABChatBarObject(controller, "chatBar");
+		WABLog("dump[%s] vc=%p visible=%d", why, (__bridge void *)controller,
+		       controller.navigationController ? controller.navigationController.visibleViewController == controller : -1);
+		WABDumpView("bar", bar);
+		WABDumpView("container", WABChatBarObject(bar, "containerView"));
+		id composer = WABChatBarObject(bar, "composerView");
+		if ([composer isKindOfClass:[UIView class]]) WABDumpView("composer", composer);
+		SEL ks = sel_registerName("keyboardState"), bi = sel_registerName("bottomInset"), cv = sel_registerName("isCoveredByViewController");
+		WABLog("  keyboardState=%llu bottomInset=%.1f covered=%d keyboardVisible=%d",
+		       [bar respondsToSelector:ks] ? ((unsigned long long (*)(id, SEL))objc_msgSend)(bar, ks) : 999ULL,
+		       [bar respondsToSelector:bi] ? ((double (*)(id, SEL))objc_msgSend)(bar, bi) : -1.0,
+		       [bar respondsToSelector:cv] ? ((BOOL (*)(id, SEL))objc_msgSend)(bar, cv) : -1,
+		       [bar respondsToSelector:@selector(isKeyboardVisible)] ? ((BOOL (*)(id, SEL))objc_msgSend)(bar, @selector(isKeyboardVisible)) : -1);
+		WABDumpIvars("vis", WABChatBarObject(bar, "visibilityState"));
+		for (NSLayoutConstraint *c in bar.superview.constraints)
+			if (c.firstItem == bar || c.secondItem == bar)
+				WABLog("  c: %s.%ld %ld %s.%ld k=%.1f p=%.0f active=%d", class_getName(object_getClass(c.firstItem)), (long)c.firstAttribute,
+				       (long)c.relation, c.secondItem ? class_getName(object_getClass(c.secondItem)) : "-", (long)c.secondAttribute,
+				       (double)c.constant, (double)c.priority, c.isActive);
+	} @catch (id ex) { WABLog("dump failed"); }
+}
+
 static void WABRestoreChatBar(WABChatBarState *state, Class barClass, int delay) {
+	char why[32]; snprintf(why, sizeof(why), "restore %dms", delay);
+	WABDumpChatBar(why, state.controller, nil);
 	UIView *root = WABVisibleChatRoot(state);
-	if (!root) return;
+	if (!root) { WABLog("chat bar: %dms chat not visible", delay); return; }
 	UIView *bar = WABCurrentChatBar(state, barClass);
 	if (!bar || bar == root || [root isDescendantOfView:bar]) return;
 	BOOL detached = !bar.superview || ![bar isDescendantOfView:root];
@@ -676,6 +751,7 @@ static void WABRestoreChatBar(WABChatBarState *state, Class barClass, int delay)
 	if (detached) WABRemountChatBar(state, bar, root);
 	if (bar.hidden) bar.hidden = NO;
 	if (bar.alpha < 1.0) bar.alpha = 1.0;
+	WABLog("chat bar: %dms after unhide hidden=%d", delay, bar.hidden);
 	// Let WhatsApp recompute width, keyboard inset and height with its own code.
 	WABChatBarUpdate(bar, "updateInitialWidth");
 	WABChatBarUpdate(bar, "updateBottomInset");
@@ -693,6 +769,7 @@ static void WABChatBarWillDisappear(UIViewController *controller, UIView *bar) {
 		WABChatBarState *state = objc_getAssociatedObject(controller, &gChatBarStateKey);
 		if (!state || (bar && bar != state.bar)) return;
 		state.appearance = nil;
+		WABDumpChatBar(bar ? "bar willDisappear" : "vc willDisappear", controller, nil);
 		UIView *current = state.bar;
 		UIView *root = WABChatRoot(controller);
 		if (current.superview && root && [current isDescendantOfView:root]) WABSnapshotChatBarHome(state, current, root);
@@ -713,7 +790,7 @@ static void WABScheduleChatBarRestore(UIViewController *controller, UIView *bar,
 		WABCurrentChatBar(state, barClass);
 		NSObject *appearance = [NSObject new];
 		state.appearance = appearance;
-		static const int delays[] = {0, 250};
+		static const int delays[] = {0, 250, 1000};
 		for (size_t index = 0; index < sizeof(delays) / sizeof(*delays); index++) {
 			int delay = delays[index];
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -754,6 +831,31 @@ static void WABInstallChatBarHooks(void) {
 				((void (*)(id, SEL, BOOL))orig)(self, sel, animated);
 			};
 		});
+		if (WAB_DEBUG) {
+			WABSwapClass(barClass, "setHidden:", NO, ^id(IMP orig, SEL sel) {
+				return ^(id self, BOOL hidden) {
+					WABLog("chat bar: setHidden:%d (was %d)", hidden, [(UIView *)self isHidden]);
+					((void (*)(id, SEL, BOOL))orig)(self, sel, hidden);
+				};
+			});
+			const char *life[] = {"willAppearInViewController:", "didDisappearInViewController:", "resignFirstResponderOnDisappearInViewController:", "showKeyboardFromViewController:"};
+			for (size_t i = 0; i < sizeof(life) / sizeof(*life); i++) {
+				const char *name = life[i];
+				WABSwapClass(barClass, name, NO, ^id(IMP orig, SEL sel) {
+					return ^(id self, id controller) {
+						WABLog("chat bar: %s", name);
+						((void (*)(id, SEL, id))orig)(self, sel, controller);
+						WABDumpChatBar(name, controller, self);
+					};
+				});
+			}
+			[[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardDidShowNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+				WABLog("keyboard did show %s", NSStringFromCGRect([n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue]).UTF8String);
+			}];
+			[[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardDidHideNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+				WABLog("keyboard did hide");
+			}];
+		}
 		WABLog("chat bar hooks: WAChatBar=%d leaving=%d WAChatViewController=%d leaving=%d",
 		       barHook, leavingHook, controllerHook, controllerLeavingHook);
 	} @catch (id ex) { WABLog("chat bar hook installation failed"); }
