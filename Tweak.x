@@ -36,16 +36,12 @@
 #import <ptrauth.h>
 #endif
 
-#ifndef WAB_UI_CAP_26
-#define WAB_UI_CAP_26 0
-#endif
-
 #ifndef WAB_DEBUG
 #define WAB_DEBUG 0
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.2.1"
+#define WAB_TWEAK_VERSION "1.2.2"
 #endif
 
 #ifndef WAB_VERSION
@@ -76,6 +72,7 @@ static CFStringRef gFakeCFNetworkVersion;
 static __thread int gTruth;     // >0 while an availability helper runs
 // For the in-app browser user agent ("CPU iPhone OS 17_1_1"), which WebKit builds itself.
 static NSString *gRealDotted, *gRealUnderscored, *gFakeUnderscored;
+static NSInteger gRealMajor;
 
 #pragma mark - Logging
 
@@ -406,28 +403,7 @@ static BOOL WABHookExport(const char *symbol, void *replacement, void **orig) {
 	return %orig;
 }
 - (BOOL)isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion)version {
-	if (WAB_FROM_APP()) {
-#if WAB_UI_CAP_26
-		// Diagnostic: questions about iOS 26+ get the real answer, so WhatsApp does not take
-		// iOS 26-only UI paths (floating composer etc.) on an old OS.
-		if (version.majorVersion >= 26) {
-			BOOL real = %orig;
-			static atomic_int n;
-			if (atomic_fetch_add(&n, 1) < 40) WABLog("osAtLeast(%ld.%ld) real=%d (cap26)", (long)version.majorVersion, (long)version.minorVersion, real);
-			return real;
-		}
-#endif
-		BOOL r = WABCompare(gFake, version) != NSOrderedAscending;
-		if (version.majorVersion >= 16) {
-			static atomic_int m;
-			if (atomic_fetch_add(&m, 1) < 60) {
-				Dl_info info; const char *img = "?"; void *ra = __builtin_return_address(0);
-				if (dladdr(ra, &info) && info.dli_fname) { const char *sl = strrchr(info.dli_fname, '/'); img = sl ? sl + 1 : info.dli_fname; }
-				WABLog("osAtLeast(%ld.%ld) -> %d from %s", (long)version.majorVersion, (long)version.minorVersion, r, img);
-			}
-		}
-		return r;
-	}
+	if (WAB_FROM_APP()) return WABCompare(gFake, version) != NSOrderedAscending;
 	return %orig;
 }
 %end
@@ -580,6 +556,10 @@ static BOOL WABSwap(const char *className, const char *selName, BOOL allowResolv
 @property (nonatomic) BOOL homeTranslates;
 @property (nonatomic) CGRect homeFrame;
 @property (nonatomic, copy) NSArray<NSLayoutConstraint *> *homeConstraints;
+@property (nonatomic, strong) UILayoutGuide *kbGuide;
+@property (nonatomic, strong) NSLayoutConstraint *kbHeight;
+@property (nonatomic, strong) NSLayoutConstraint *kbBarPin;
+@property (nonatomic, weak) NSLayoutConstraint *nativeKeyboardPin;
 @end
 
 @implementation WABChatBarState
@@ -733,6 +713,130 @@ static void WABDumpChatBar(const char *why, UIViewController *controller, UIView
 	} @catch (id ex) { WABLog("dump failed"); }
 }
 
+
+#pragma mark Keyboard guide replacement (iOS < 16)
+
+// Device logs (1.2.1): WhatsApp pins WAChatBar.bottom == view.keyboardLayoutGuide.top (required).
+// On iOS 15 that guide comes back wrong after the chat view leaves the window (info page push):
+// on return its top sits ~115pt below the screen, so the bar is laid out at y=926 on a 926pt
+// screen - present, not hidden, just off screen - and with the keyboard up it hides behind it.
+// On iOS < 16 swap that one constraint for a tweak-owned guide driven by keyboard notifications.
+
+static NSHashTable<WABChatBarState *> *gKeyboardStates;
+static CGRect gKeyboardEndFrame;   // screen coordinates, CGRectNull when hidden
+static BOOL gKeyboardShown;
+
+static BOOL WABIsKeyboardGuide(id item) {
+	if (!item || ![item isKindOfClass:[UILayoutGuide class]]) return NO;
+	if ([UIView instancesRespondToSelector:@selector(keyboardLayoutGuide)]) {
+		UIView *owner = ((UILayoutGuide *)item).owningView;
+		if (owner && item == owner.keyboardLayoutGuide) return YES;
+	}
+	return strstr(class_getName(object_getClass(item)), "Keyboard") != NULL;
+}
+
+static CGFloat WABKeyboardOverlap(UIView *root) {
+	CGFloat safe = root.safeAreaInsets.bottom;
+	if (!gKeyboardShown || CGRectIsNull(gKeyboardEndFrame) || !root.window) return safe;
+	UIScreen *screen = root.window.screen ?: [UIScreen mainScreen];
+	CGRect kb = [root convertRect:gKeyboardEndFrame fromCoordinateSpace:screen.coordinateSpace];
+	CGFloat overlap = CGRectGetMaxY(root.bounds) - CGRectGetMinY(kb);
+	if (!isfinite(overlap) || overlap < 0) overlap = 0;
+	if (overlap > root.bounds.size.height) overlap = 0;
+	return MAX(overlap, safe);
+}
+
+static void WABUpdateKeyboardGuide(WABChatBarState *state, UIView *root) {
+	if (!state.kbHeight || !root) return;
+	CGFloat h = WABKeyboardOverlap(root);
+	if (fabs(state.kbHeight.constant - h) > 0.5) state.kbHeight.constant = h;
+}
+
+static void WABInstallKeyboardGuide(WABChatBarState *state, UIView *bar, UIView *root) {
+	if (gRealMajor <= 0 || gRealMajor >= 16) return;
+	UIView *parent = bar.superview;
+	if (!parent || !(parent == root || [parent isDescendantOfView:root])) return;
+	NSLayoutConstraint *native = nil;
+	for (UIView *view = parent; view && !native; view = view.superview) {
+		for (NSLayoutConstraint *c in view.constraints) {
+			if (!c.isActive || c == state.kbBarPin) continue;
+			if (c.firstItem == bar && c.firstAttribute == NSLayoutAttributeBottom && WABIsKeyboardGuide(c.secondItem)) { native = c; break; }
+			if (c.secondItem == bar && c.secondAttribute == NSLayoutAttributeBottom && WABIsKeyboardGuide(c.firstItem)) { native = c; break; }
+		}
+		if (view == root) break;
+	}
+	if (!state.kbGuide || state.kbGuide.owningView != root) {
+		if (state.kbGuide.owningView) {
+			if (state.kbBarPin) state.kbBarPin.active = NO;
+			[state.kbGuide.owningView removeLayoutGuide:state.kbGuide];
+		}
+		UILayoutGuide *guide = [UILayoutGuide new];
+		guide.identifier = @"WABKeyboardGuide";
+		[root addLayoutGuide:guide];
+		NSLayoutConstraint *height = [guide.heightAnchor constraintEqualToConstant:root.safeAreaInsets.bottom];
+		[NSLayoutConstraint activateConstraints:@[
+			[guide.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+			[guide.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+			[guide.bottomAnchor constraintEqualToAnchor:root.bottomAnchor], height]];
+		state.kbGuide = guide;
+		state.kbHeight = height;
+		state.kbBarPin = nil;
+	}
+	if (native) {
+		native.active = NO;
+		state.nativeKeyboardPin = native;
+		WABLog("chat bar: replaced native keyboard guide pin k=%.1f", (double)native.constant);
+	}
+	if (!state.kbBarPin && (native || state.nativeKeyboardPin)) {
+		CGFloat k = native ? (native.firstItem == bar ? native.constant : -native.constant) : 0;
+		NSLayoutConstraint *pin = [bar.bottomAnchor constraintEqualToAnchor:state.kbGuide.topAnchor constant:k];
+		pin.priority = native ? native.priority : UILayoutPriorityRequired;
+		pin.identifier = @"WABKeyboardPin";
+		state.kbBarPin = pin;
+	}
+	if (state.kbBarPin && !state.kbBarPin.isActive) state.kbBarPin.active = YES;
+	if (!gKeyboardStates) gKeyboardStates = [NSHashTable weakObjectsHashTable];
+	[gKeyboardStates addObject:state];
+	WABUpdateKeyboardGuide(state, root);
+}
+
+static void WABKeyboardChanged(NSNotification *note, BOOL shown) {
+	@try {
+		NSValue *end = note.userInfo[UIKeyboardFrameEndUserInfoKey];
+		gKeyboardShown = shown && end;
+		gKeyboardEndFrame = end ? end.CGRectValue : CGRectNull;
+		if (gKeyboardShown) {
+			CGRect screen = [UIScreen mainScreen].bounds;
+			if (CGRectGetMinY(gKeyboardEndFrame) >= CGRectGetMaxY(screen) - 0.5 || CGRectIsEmpty(gKeyboardEndFrame)) gKeyboardShown = NO;
+		}
+		double duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+		NSInteger curve = [note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
+		for (WABChatBarState *state in gKeyboardStates.allObjects) {
+			UIView *root = state.kbGuide.owningView;
+			if (!root.window || !state.kbBarPin.isActive) continue;
+			WABUpdateKeyboardGuide(state, root);
+			if (duration > 0) {
+				[UIView animateWithDuration:duration delay:0 options:(UIViewAnimationOptions)(curve << 16) | UIViewAnimationOptionBeginFromCurrentState
+				                 animations:^{ [root layoutIfNeeded]; } completion:nil];
+			} else {
+				[root layoutIfNeeded];
+			}
+		}
+	} @catch (id ex) { WABLog("chat bar: keyboard update failed"); }
+}
+
+static void WABObserveKeyboard(void) {
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		gKeyboardEndFrame = CGRectNull;
+		NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+		[nc addObserverForName:UIKeyboardWillChangeFrameNotification object:nil queue:[NSOperationQueue mainQueue]
+		            usingBlock:^(NSNotification *n) { WABKeyboardChanged(n, YES); }];
+		[nc addObserverForName:UIKeyboardWillHideNotification object:nil queue:[NSOperationQueue mainQueue]
+		            usingBlock:^(NSNotification *n) { WABKeyboardChanged(n, NO); }];
+	});
+}
+
 static void WABRestoreChatBar(WABChatBarState *state, Class barClass, int delay) {
 	char why[32]; snprintf(why, sizeof(why), "restore %dms", delay);
 	WABDumpChatBar(why, state.controller, nil);
@@ -744,11 +848,18 @@ static void WABRestoreChatBar(WABChatBarState *state, Class barClass, int delay)
 	if (WAB_DEBUG) WABLog("chat bar: %dms bar=%p parent=%p detached=%d hidden=%d alpha=%.2f frame=%s",
 	                      delay, (__bridge void *)bar, (__bridge void *)bar.superview, detached, bar.hidden,
 	                      (double)bar.alpha, NSStringFromCGRect(bar.frame).UTF8String);
+	if (!detached) {
+		WABInstallKeyboardGuide(state, bar, root);
+		[root layoutIfNeeded];
+	}
 	if (!detached && !bar.hidden && bar.alpha > 0.01 && CGRectIntersectsRect(root.bounds, [bar convertRect:bar.bounds toView:root])) {
 		WABSnapshotChatBarHome(state, bar, root);
 		return;
 	}
-	if (detached) WABRemountChatBar(state, bar, root);
+	if (detached) {
+		WABRemountChatBar(state, bar, root);
+		WABInstallKeyboardGuide(state, bar, root);
+	}
 	if (bar.hidden) bar.hidden = NO;
 	if (bar.alpha < 1.0) bar.alpha = 1.0;
 	WABLog("chat bar: %dms after unhide hidden=%d", delay, bar.hidden);
@@ -807,6 +918,7 @@ static void WABInstallChatBarHooks(void) {
 		Class barClass = NSClassFromString(@"WAChatBar");
 		Class controllerClass = NSClassFromString(@"WAChatViewController");
 		if (!barClass || !controllerClass) return;
+		WABObserveKeyboard();
 		BOOL barHook = WABSwapClass(barClass, "didAppearInViewController:", NO, ^id(IMP orig, SEL sel) {
 			return ^(id self, id controller) {
 				((void (*)(id, SEL, id))orig)(self, sel, controller);
@@ -1420,6 +1532,7 @@ static void WABLoadConfig(void) {
 
 	// Only ever raise the version; on a newer real OS leave reporting alone.
 	NSOperatingSystemVersion real = [[NSProcessInfo processInfo] operatingSystemVersion];
+	gRealMajor = real.majorVersion;
 	gSpoof = gFake.majorVersion > 0 && WABCompare(real, gFake) == NSOrderedAscending;
 
 	gRealDotted = real.patchVersion ? [NSString stringWithFormat:@"%ld.%ld.%ld", (long)real.majorVersion, (long)real.minorVersion, (long)real.patchVersion]

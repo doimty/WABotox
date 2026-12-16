@@ -17,8 +17,6 @@ WAB_AVAIL_CAP_MINOR ?= 5
 
 # 1 = write <app container>/Library/Caches/WABotox.log (debugging only).
 WAB_DEBUG ?= 0
-# 1 = iOS 26+ version questions get the real answer (diagnostic).
-WAB_UI_CAP_26 ?= 0
 
 include $(THEOS)/makefiles/common.mk
 
@@ -28,6 +26,6 @@ WABotox_FRAMEWORKS = Foundation UIKit CoreFoundation
 WABotox_CFLAGS = -fobjc-arc -Os \
 	-DWAB_VERSION='"$(WAB_VERSION)"' -DWAB_BUILD='"$(WAB_BUILD)"' -DWAB_DARWIN='"$(WAB_DARWIN)"' \
 	-DWAB_CFNETWORK='"$(WAB_CFNETWORK)"' \
-	-DWAB_AVAIL_CAP_MAJOR=$(WAB_AVAIL_CAP_MAJOR) -DWAB_AVAIL_CAP_MINOR=$(WAB_AVAIL_CAP_MINOR) -DWAB_DEBUG=$(WAB_DEBUG) -DWAB_UI_CAP_26=$(WAB_UI_CAP_26)
+	-DWAB_AVAIL_CAP_MAJOR=$(WAB_AVAIL_CAP_MAJOR) -DWAB_AVAIL_CAP_MINOR=$(WAB_AVAIL_CAP_MINOR) -DWAB_DEBUG=$(WAB_DEBUG)
 
 include $(THEOS_MAKE_PATH)/tweak.mk

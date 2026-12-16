@@ -24,6 +24,21 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
+## 1.2.2
+
+Root cause found from the 1.2.1 device log. WhatsApp pins `WAChatBar.bottom` to
+`view.keyboardLayoutGuide.top` (required). On iOS 15 that guide comes back wrong after the chat view
+leaves the window (opening the contact info page): on return its top is about 115 pt below the
+screen, so the bar is laid out at y = 926 on a 926 pt screen. It is not hidden or detached, it is
+off screen; with the keyboard up it ends up behind the keyboard, which reads as a blank bar.
+
+On real iOS < 16 the tweak now replaces that single constraint with a tweak-owned layout guide
+(`WABKeyboardGuide`, height = max(keyboard overlap, bottom safe area)) driven by
+`UIKeyboardWillChangeFrame` / `UIKeyboardWillHide`, animated with the keyboard's own curve. It is
+installed the first time a chat appears and re-checked on every return. iOS 16+ is untouched.
+1.2.1's diagnostics stay behind `WAB_DEBUG=1`; the iOS 26 version-check experiment is removed
+(the log showed WhatsApp never asks `isOperatingSystemAtLeastVersion:` for 16+).
+
 ## 1.2.0
 
 Rewrite of the `WAChatBar` recovery. `WAChatBar` is a `WADraggableInputView`: WhatsApp moves it
