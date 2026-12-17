@@ -24,6 +24,14 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
+## 1.2.4
+
+Fixes a `WidgetExtension` crash on iOS 15.1.1 (`EXC_BAD_ACCESS` / `SIGBUS`, instruction abort at
+`__memmove_chk+0`) caused by ElleKit's `MSHookFunction` shim while WABotox's `%ctor` inline-patched
+`libsystem_c`. The tweak now rebinds the `sysctlbyname`, `sysctl` and `uname` imports in WhatsApp's
+own images, avoiding inline patches to shared-cache code. As a side effect, CFNetwork's Darwin
+version is no longer spoofed through `sysctl` / `uname`.
+
 ## 1.2.3
 
 Fixes an occasional crash on iOS 15.1 (`EXC_CRASH` / `SIGABRT`, unrecognized selector) inside

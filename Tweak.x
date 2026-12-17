@@ -19,6 +19,7 @@
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 #import <mach-o/getsect.h>
+#import <mach/mach.h>
 #import <sys/sysctl.h>
 #import <sys/utsname.h>
 #import <dlfcn.h>
@@ -41,7 +42,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.2.3"
+#define WAB_TWEAK_VERSION "1.2.4"
 #endif
 
 #ifndef WAB_VERSION
@@ -121,6 +122,9 @@ static WABRange gRanges[WAB_MAX_RANGES];
 static _Atomic int gRangeCount;
 static char gBundleDir[PATH_MAX];
 static size_t gBundleDirLen;
+static int gWABReboundSlots;
+
+static void WABRebindImage(const struct mach_header_64 *mh, intptr_t slide);
 
 // dyld may report the same file as /private/var/… or /var/…
 static const char *WABNormPath(const char *p) {
@@ -137,8 +141,10 @@ static void WABImageAdded(const struct mach_header *mh, intptr_t slide) {
 	int kind = 0;
 	if (gBundleDirLen && strncmp(path, gBundleDir, gBundleDirLen) == 0 && path[gBundleDirLen] == '/')
 		kind = WABCallerApp;
-	else if (strstr(info.dli_fname, "/CFNetwork.framework/CFNetwork"))
+	else if (strstr(info.dli_fname, "/CFNetwork.framework/CFNetwork")) {
+		// CFNetwork's sysctl/uname Darwin version is no longer faked; shared-cache calls use direct branches.
 		kind = WABCallerCFNetwork;
+	}
 	if (!kind) return;
 
 	const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
@@ -154,6 +160,10 @@ static void WABImageAdded(const struct mach_header *mh, intptr_t slide) {
 		gRanges[n].hi = gRanges[n].lo + (uintptr_t)seg->vmsize;
 		gRanges[n].kind = kind;
 		atomic_store(&gRangeCount, n + 1);
+		if (kind == WABCallerApp && gSpoof) {
+			WABRebindImage(mh64, slide);
+			WABLog("rebound %s: %d slots", path, gWABReboundSlots);
+		}
 		return;
 	}
 }
@@ -272,6 +282,113 @@ static int hook_uname(struct utsname *u) {
 		WABRewriteKernelVersion(u->version, sizeof(u->version));
 	}
 	return r;
+}
+
+static BOOL WABWriteImportSlot(void **slot, void *replacement) {
+	vm_address_t slotAddress = (vm_address_t)slot;
+	vm_address_t pageAddress = slotAddress & ~((vm_address_t)vm_page_size - 1);
+	vm_address_t regionAddress = pageAddress;
+	vm_size_t regionSize = 0;
+	vm_region_basic_info_data_64_t regionInfo;
+	mach_msg_type_number_t regionInfoCount = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t objectName = MACH_PORT_NULL;
+	kern_return_t kr = vm_region_64(mach_task_self(), &regionAddress, &regionSize,
+	                                VM_REGION_BASIC_INFO_64, (vm_region_info_t)&regionInfo,
+	                                &regionInfoCount, &objectName);
+	if (objectName != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), objectName);
+	if (kr != KERN_SUCCESS || regionSize < vm_page_size || pageAddress < regionAddress ||
+	    pageAddress - regionAddress > regionSize - vm_page_size)
+		return NO;
+
+	vm_prot_t originalProtection = regionInfo.protection;
+	if (originalProtection & VM_PROT_WRITE) {
+		*(void * volatile *)slot = replacement;
+		return YES;
+	}
+
+	kr = vm_protect(mach_task_self(), pageAddress, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+	if (kr != KERN_SUCCESS)
+		kr = vm_protect(mach_task_self(), pageAddress, vm_page_size, FALSE,
+		                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) return NO;
+
+	*(void * volatile *)slot = replacement;
+	vm_protect(mach_task_self(), pageAddress, vm_page_size, FALSE, originalProtection);
+	return YES;
+}
+
+static void *WABReplacementForSymbol(const char *name, void *slotAddress, BOOL authenticated) {
+	void *fn = NULL;
+	if (strcmp(name, "_sysctlbyname") == 0)
+		fn = (void *)hook_sysctlbyname;
+	else if (strcmp(name, "_sysctl") == 0)
+		fn = (void *)hook_sysctl;
+	else if (strcmp(name, "_uname") == 0)
+		fn = (void *)hook_uname;
+	if (!fn) return NULL;
+#if __has_feature(ptrauth_calls)
+	if (authenticated)
+		return ptrauth_sign_unauthenticated(ptrauth_strip(fn, ptrauth_key_function_pointer),
+		                                    ptrauth_key_asia, slotAddress);
+#endif
+	return fn;
+}
+
+static void WABRebindImage(const struct mach_header_64 *mh, intptr_t slide) {
+	gWABReboundSlots = 0;
+	if (!mh || mh->magic != MH_MAGIC_64) return;
+	Dl_info me;
+	if (dladdr((void *)&WABRebindImage, &me) && me.dli_fbase == (void *)mh) return;
+
+	const struct symtab_command *symtabCommand = NULL;
+	const struct dysymtab_command *dysymtabCommand = NULL;
+	uintptr_t linkeditBase = 0;
+	const struct load_command *lc = (const struct load_command *)(mh + 1);
+	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+		if (lc->cmd == LC_SYMTAB) {
+			symtabCommand = (const struct symtab_command *)lc;
+		} else if (lc->cmd == LC_DYSYMTAB) {
+			dysymtabCommand = (const struct dysymtab_command *)lc;
+		} else if (lc->cmd == LC_SEGMENT_64) {
+			const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+			if (strcmp(seg->segname, SEG_LINKEDIT) == 0)
+				linkeditBase = (uintptr_t)slide + (uintptr_t)seg->vmaddr - (uintptr_t)seg->fileoff;
+		}
+	}
+	if (!symtabCommand || !dysymtabCommand || !linkeditBase) return;
+
+	const struct nlist_64 *symbols = (const struct nlist_64 *)(linkeditBase + symtabCommand->symoff);
+	const char *strings = (const char *)(linkeditBase + symtabCommand->stroff);
+	const uint32_t *indirectSymbols = (const uint32_t *)(linkeditBase + dysymtabCommand->indirectsymoff);
+	lc = (const struct load_command *)(mh + 1);
+	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+		if (lc->cmd != LC_SEGMENT_64) continue;
+		const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+		BOOL authenticated = strncmp(seg->segname, "__AUTH", 6) == 0;
+		struct section_64 *section = (struct section_64 *)(seg + 1);
+		for (uint32_t sectionIndex = 0; sectionIndex < seg->nsects; sectionIndex++, section++) {
+			uint32_t sectionType = section->flags & SECTION_TYPE;
+			if (sectionType != S_LAZY_SYMBOL_POINTERS && sectionType != S_NON_LAZY_SYMBOL_POINTERS)
+				continue;
+			BOOL sectionAuthenticated = authenticated || strcmp(section->sectname, "__auth_got") == 0;
+			uint64_t slotCount = section->size / sizeof(void *);
+			for (uint64_t slotIndex = 0; slotIndex < slotCount; slotIndex++) {
+				uint64_t indirectIndex = (uint64_t)section->reserved1 + slotIndex;
+				if (indirectIndex >= dysymtabCommand->nindirectsyms) break;
+				uint32_t symbolIndex = indirectSymbols[indirectIndex];
+				if (symbolIndex & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
+				if (symbolIndex >= symtabCommand->nsyms) continue;
+				const struct nlist_64 *symbol = &symbols[symbolIndex];
+				if (symbol->n_un.n_strx >= symtabCommand->strsize) continue;
+				const char *name = strings + symbol->n_un.n_strx;
+				size_t nameLength = strnlen(name, symtabCommand->strsize - symbol->n_un.n_strx);
+				if (nameLength == symtabCommand->strsize - symbol->n_un.n_strx) continue;
+				void **slot = (void **)((uintptr_t)section->addr + (uintptr_t)slide + slotIndex * sizeof(void *));
+				void *replacement = WABReplacementForSymbol(name, slot, sectionAuthenticated);
+				if (replacement && WABWriteImportSlot(slot, replacement)) gWABReboundSlots++;
+			}
+		}
+	}
 }
 
 // SharedModules reads SystemVersion.plist through CFReadStream + CFPropertyListCreateWithData.
@@ -1586,6 +1703,9 @@ static void WABLoadConfig(void) {
 		}
 
 		WABLoadConfig();
+		orig_sysctlbyname = sysctlbyname;
+		orig_sysctl = sysctl;
+		orig_uname = uname;
 		WABLog("bundle %s | real %s -> reporting %s (%s), spoof %d",
 		       gBundleDir, gRealDotted.UTF8String, gFakeVersion.UTF8String, gFakeBuild.UTF8String, gSpoof);
 		%init;
@@ -1593,9 +1713,6 @@ static void WABLoadConfig(void) {
 		_dyld_register_func_for_add_image(WABImageAdded);
 
 		if (gSpoof) {
-			MSHookFunction((void *)sysctlbyname, (void *)hook_sysctlbyname, (void **)&orig_sysctlbyname);
-			MSHookFunction((void *)sysctl, (void *)hook_sysctl, (void **)&orig_sysctl);
-			MSHookFunction((void *)uname, (void *)hook_uname, (void **)&orig_uname);
 			MSHookFunction((void *)CFPropertyListCreateWithData, (void *)hook_CFPropertyListCreateWithData,
 			               (void **)&orig_CFPropertyListCreateWithData);
 			MSHookFunction((void *)CFBundleGetValueForInfoDictionaryKey, (void *)hook_CFBundleGetValueForInfoDictionaryKey,
