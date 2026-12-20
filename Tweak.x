@@ -42,7 +42,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.2.5"
+#define WAB_TWEAK_VERSION "1.2.6"
 #endif
 
 #ifndef WAB_VERSION
@@ -1539,6 +1539,13 @@ static void WABInstallWebViewHooks(void) {
 
 #pragma mark - WhatsApp + Muse SF Symbol compatibility
 
+static NSString *WABFallbackSymbolName(NSString *name) {
+	if ([name isEqualToString:@"list.clipboard"]) return @"doc.on.clipboard";
+	if ([name isEqualToString:@"key.horizontal"]) return @"key.fill";
+	if ([name isEqualToString:@"dollarsign.arrow.circlepath"]) return @"dollarsign.circle";
+	return @"creditcard";
+}
+
 %group SFCompat
 
 %hook UIImage
@@ -1546,15 +1553,17 @@ static void WABInstallWebViewHooks(void) {
 + (UIImage *)systemImageNamed:(NSString *)name {
 	UIImage *image = %orig;
 	if (image || !name.length) return image;
-	NSLog(@"[WABotox SFCompat] missing symbol %@", name);
-	return %orig(@"creditcard");
+	NSString *fallbackName = WABFallbackSymbolName(name);
+	NSLog(@"[WABotox SFCompat] missing symbol %@; mapped name %@", name, fallbackName);
+	return %orig(fallbackName);
 }
 
 + (UIImage *)systemImageNamed:(NSString *)name withConfiguration:(UIImageSymbolConfiguration *)configuration {
 	UIImage *image = %orig;
 	if (image || !name.length) return image;
-	NSLog(@"[WABotox SFCompat] missing symbol %@", name);
-	return %orig(@"creditcard", configuration);
+	NSString *fallbackName = WABFallbackSymbolName(name);
+	NSLog(@"[WABotox SFCompat] missing symbol %@; mapped name %@", name, fallbackName);
+	return %orig(fallbackName, configuration);
 }
 
 %end

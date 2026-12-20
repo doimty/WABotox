@@ -121,19 +121,27 @@ static void MuseLog(BOOL alwaysWrite, NSString *format, ...) {
             }
         }
 
-        NSString *line = [NSString stringWithFormat:@"[MuseSFCompat v3] %@ %@",
+        NSString *line = [NSString stringWithFormat:@"[MuseSFCompat v4] %@ %@",
                           [[NSDate date] description], message ?: @""];
         MuseWriteFileLine(line);
         NSLog(@"%@", line);
     }
 }
 
-static void MuseLogImageCall(NSString *selectorName, NSString *name, UIImage *originalImage, BOOL fallbackUsed) {
-    MuseLog(NO, @"selector=%@ imageName=%@ originalResult=%@ fallback=%@",
+static NSString *MuseFallbackSymbolName(NSString *name) {
+    if ([name isEqualToString:@"list.clipboard"]) return @"doc.on.clipboard";
+    if ([name isEqualToString:@"key.horizontal"]) return @"key.fill";
+    if ([name isEqualToString:@"dollarsign.arrow.circlepath"]) return @"dollarsign.circle";
+    return @"creditcard";
+}
+
+static void MuseLogImageCall(NSString *selectorName, NSString *name, UIImage *originalImage, BOOL fallbackUsed, NSString *mappedName) {
+    MuseLog(NO, @"selector=%@ imageName=%@ originalResult=%@ fallback=%@ mappedName=%@",
             selectorName,
             name ?: @"(null)",
             originalImage ? @"non-nil" : @"nil",
-            fallbackUsed ? @"substituted" : @"no");
+            fallbackUsed ? @"substituted" : @"no",
+            mappedName ?: @"(none)");
 }
 
 static UIImage *MuseSystemImageNamed(id self, SEL _cmd, NSString *name) {
@@ -141,8 +149,9 @@ static UIImage *MuseSystemImageNamed(id self, SEL _cmd, NSString *name) {
     UIImage *image = original(self, _cmd, name);
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
-    if (fallbackUsed) image = original(self, _cmd, @"creditcard");
-    MuseLogImageCall(@"systemImageNamed:", name, originalWasNil ? nil : image, fallbackUsed);
+    NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (fallbackUsed) image = original(self, _cmd, mappedName);
+    MuseLogImageCall(@"systemImageNamed:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
 }
 
@@ -151,8 +160,9 @@ static UIImage *MuseSystemImageNamedWithConfiguration(id self, SEL _cmd, NSStrin
     UIImage *image = original(self, _cmd, name, configuration);
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
-    if (fallbackUsed) image = original(self, _cmd, @"creditcard", configuration);
-    MuseLogImageCall(@"systemImageNamed:withConfiguration:", name, originalWasNil ? nil : image, fallbackUsed);
+    NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (fallbackUsed) image = original(self, _cmd, mappedName, configuration);
+    MuseLogImageCall(@"systemImageNamed:withConfiguration:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
 }
 
@@ -162,8 +172,9 @@ static UIImage *MuseSystemImageNamedCompatibleWithTraitCollection(id self, SEL _
     UIImage *image = original(self, _cmd, name, traits);
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
-    if (fallbackUsed) image = original(self, _cmd, @"creditcard", traits);
-    MuseLogImageCall(@"systemImageNamed:compatibleWithTraitCollection:", name, originalWasNil ? nil : image, fallbackUsed);
+    NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (fallbackUsed) image = original(self, _cmd, mappedName, traits);
+    MuseLogImageCall(@"systemImageNamed:compatibleWithTraitCollection:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
 }
 
@@ -172,8 +183,9 @@ static UIImage *MuseSystemImageNamedVariableValueWithConfiguration(id self, SEL 
     UIImage *image = original(self, _cmd, name, variableValue, configuration);
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
-    if (fallbackUsed) image = original(self, _cmd, @"creditcard", variableValue, configuration);
-    MuseLogImageCall(@"systemImageNamed:variableValue:withConfiguration:", name, originalWasNil ? nil : image, fallbackUsed);
+    NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (fallbackUsed) image = original(self, _cmd, mappedName, variableValue, configuration);
+    MuseLogImageCall(@"systemImageNamed:variableValue:withConfiguration:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
 }
 
@@ -182,8 +194,9 @@ static UIImage *MuseSystemImageNamedWithConfigurationVariableValue(id self, SEL 
     UIImage *image = original(self, _cmd, name, configuration, variableValue);
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
-    if (fallbackUsed) image = original(self, _cmd, @"creditcard", configuration, variableValue);
-    MuseLogImageCall(@"systemImageNamed:withConfiguration:variableValue:", name, originalWasNil ? nil : image, fallbackUsed);
+    NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (fallbackUsed) image = original(self, _cmd, mappedName, configuration, variableValue);
+    MuseLogImageCall(@"systemImageNamed:withConfiguration:variableValue:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
 }
 
@@ -192,8 +205,9 @@ static UIImage *MusePrivateSystemImageNamed(id self, SEL _cmd, NSString *name) {
     UIImage *image = original(self, _cmd, name);
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
-    if (fallbackUsed) image = original(self, _cmd, @"creditcard");
-    MuseLogImageCall(@"_systemImageNamed:", name, originalWasNil ? nil : image, fallbackUsed);
+    NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (fallbackUsed) image = original(self, _cmd, mappedName);
+    MuseLogImageCall(@"_systemImageNamed:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
 }
 
@@ -202,8 +216,9 @@ static UIImage *MusePrivateSystemImageNamedWithConfiguration(id self, SEL _cmd, 
     UIImage *image = original(self, _cmd, name, configuration);
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
-    if (fallbackUsed) image = original(self, _cmd, @"creditcard", configuration);
-    MuseLogImageCall(@"_systemImageNamed:withConfiguration:", name, originalWasNil ? nil : image, fallbackUsed);
+    NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (fallbackUsed) image = original(self, _cmd, mappedName, configuration);
+    MuseLogImageCall(@"_systemImageNamed:withConfiguration:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
 }
 
@@ -211,19 +226,19 @@ static UIImage *MusePrivateSystemImageNamedWithConfiguration(id self, SEL _cmd, 
 // asset catalog path without changing its result.
 static UIImage *MuseImageNamed(id self, SEL _cmd, NSString *name) {
     UIImage *image = ((MuseImageNamedIMP)MuseOrigImageNamed)(self, _cmd, name);
-    MuseLogImageCall(@"imageNamed:", name, image, NO);
+    MuseLogImageCall(@"imageNamed:", name, image, NO, nil);
     return image;
 }
 
 static UIImage *MuseImageNamedInBundleWithConfiguration(id self, SEL _cmd, NSString *name, NSBundle *bundle, id configuration) {
     UIImage *image = ((MuseImageNamedInBundleWithConfigurationIMP)MuseOrigImageNamedInBundleWithConfiguration)(self, _cmd, name, bundle, configuration);
-    MuseLogImageCall(@"imageNamed:inBundle:withConfiguration:", name, image, NO);
+    MuseLogImageCall(@"imageNamed:inBundle:withConfiguration:", name, image, NO, nil);
     return image;
 }
 
 static UIImage *MusePrivateImageNamed(id self, SEL _cmd, NSString *name) {
     UIImage *image = ((MuseImageNamedIMP)MuseOrigPrivateImageNamed)(self, _cmd, name);
-    MuseLogImageCall(@"_imageNamed:", name, image, NO);
+    MuseLogImageCall(@"_imageNamed:", name, image, NO, nil);
     return image;
 }
 
@@ -288,7 +303,7 @@ __attribute__((constructor))
 static void MuseSFCompatInit(void) {
     NSString *bundleIdentifier = [[NSBundle mainBundle] bundleIdentifier];
     NSProcessInfo *processInfo = [NSProcessInfo processInfo];
-    MuseLog(YES, @"MuseSFCompat v3 build=diagnostic-3");
+    MuseLog(YES, @"MuseSFCompat v4 build=diagnostic-4");
     MuseLog(YES, @"hostBundleID=%@ processName=%@ iOS=%@",
             bundleIdentifier ?: @"(null)",
             processInfo.processName ?: @"(null)",
