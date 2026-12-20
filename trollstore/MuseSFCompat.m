@@ -1,5 +1,5 @@
 /*
- * TrollFools injects this standalone dylib into Muse (com.facebook.hatch).
+ * TrollFools injects this standalone dylib into WhatsApp/WhatsAppSMB/Muse.
  * It is kept independent because a RootHide tweak cannot inject into the
  * TrollStore app, and the substrate path is unavailable there.
  *
@@ -121,7 +121,7 @@ static void MuseLog(BOOL alwaysWrite, NSString *format, ...) {
             }
         }
 
-        NSString *line = [NSString stringWithFormat:@"[MuseSFCompat v2] %@ %@",
+        NSString *line = [NSString stringWithFormat:@"[MuseSFCompat v3] %@ %@",
                           [[NSDate date] description], message ?: @""];
         MuseWriteFileLine(line);
         NSLog(@"%@", line);
@@ -288,14 +288,16 @@ __attribute__((constructor))
 static void MuseSFCompatInit(void) {
     NSString *bundleIdentifier = [[NSBundle mainBundle] bundleIdentifier];
     NSProcessInfo *processInfo = [NSProcessInfo processInfo];
-    MuseLog(YES, @"MuseSFCompat v2 build=diagnostic-2");
+    MuseLog(YES, @"MuseSFCompat v3 build=diagnostic-3");
     MuseLog(YES, @"hostBundleID=%@ processName=%@ iOS=%@",
             bundleIdentifier ?: @"(null)",
             processInfo.processName ?: @"(null)",
             processInfo.operatingSystemVersionString ?: @"(null)");
 
     Class imageClass = objc_getClass("UIImage");
-    if (![bundleIdentifier isEqualToString:@"com.facebook.hatch"]) {
+    if (![bundleIdentifier isEqualToString:@"net.whatsapp.WhatsApp"] &&
+        ![bundleIdentifier isEqualToString:@"net.whatsapp.WhatsAppSMB"] &&
+        ![bundleIdentifier isEqualToString:@"com.facebook.hatch"]) {
         MuseLog(YES, @"bundle guard mismatch; swizzling skipped");
         MuseReportSkippedHooks(imageClass);
         return;

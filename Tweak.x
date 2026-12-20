@@ -42,7 +42,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.2.4"
+#define WAB_TWEAK_VERSION "1.2.5"
 #endif
 
 #ifndef WAB_VERSION
@@ -1537,7 +1537,7 @@ static void WABInstallWebViewHooks(void) {
 	});
 }
 
-#pragma mark - Muse SF Symbol compatibility
+#pragma mark - WhatsApp + Muse SF Symbol compatibility
 
 %group SFCompat
 
@@ -1589,8 +1589,10 @@ static void WABLoadConfig(void) {
 
 %ctor {
 	@autoreleasepool {
+		// Logos allows only one textual %init per group: init SFCompat once
+		// here so both Muse and WhatsApp hosts get the symbol fallback.
+		%init(SFCompat);
 		if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.facebook.hatch"]) {
-			%init(SFCompat);
 			return;
 		}
 		WABLogOpen();
