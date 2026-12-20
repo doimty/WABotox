@@ -16,5 +16,6 @@
 	"net.whatsapp.WhatsAppSMB.ShareExtension",
 	"net.whatsapp.WhatsAppSMB.WidgetExtension",
 	"net.whatsapp.WhatsAppSMB.AppMigrationExtension",
-	"net.whatsapp.WhatsAppSMB.NPCIPaymentsExtension"
+	"net.whatsapp.WhatsAppSMB.NPCIPaymentsExtension",
+	"com.facebook.hatch"
 ); }; }

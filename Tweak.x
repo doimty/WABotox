@@ -1,5 +1,6 @@
-// WABotox: keeps WhatsApp / WhatsApp Business young on older iOS versions.
-// Loaded into WhatsApp and WhatsApp Business only (see WABotox.plist).
+// WABotox: keeps WhatsApp / WhatsApp Business young on older iOS versions,
+// with an SF Symbol fallback for Muse.
+// Loaded into WhatsApp, WhatsApp Business, and Muse (see WABotox.plist).
 //
 // OS primitives: the version is spoofed only when the CALLER is code that ships
 //          inside the app bundle (main binary, SharedModules, bundled frameworks).
@@ -41,7 +42,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.2.3"
+#define WAB_TWEAK_VERSION "1.2.4"
 #endif
 
 #ifndef WAB_VERSION
@@ -1536,6 +1537,30 @@ static void WABInstallWebViewHooks(void) {
 	});
 }
 
+#pragma mark - Muse SF Symbol compatibility
+
+%group SFCompat
+
+%hook UIImage
+
++ (UIImage *)systemImageNamed:(NSString *)name {
+	UIImage *image = %orig;
+	if (image || !name.length) return image;
+	NSLog(@"[WABotox SFCompat] missing symbol %@", name);
+	return %orig(@"creditcard");
+}
+
++ (UIImage *)systemImageNamed:(NSString *)name withConfiguration:(UIImageSymbolConfiguration *)configuration {
+	UIImage *image = %orig;
+	if (image || !name.length) return image;
+	NSLog(@"[WABotox SFCompat] missing symbol %@", name);
+	return %orig(@"creditcard", configuration);
+}
+
+%end
+
+%end
+
 #pragma mark - Init
 
 static void WABLoadConfig(void) {
@@ -1564,6 +1589,10 @@ static void WABLoadConfig(void) {
 
 %ctor {
 	@autoreleasepool {
+		if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.facebook.hatch"]) {
+			%init(SFCompat);
+			return;
+		}
 		WABLogOpen();
 		WABLog("---- WABotox %s loaded (pid %d) ----", WAB_TWEAK_VERSION, getpid());
 		// Not _dyld_get_image_name(0): with a jailbreak's injected loader, image 0 is not the app.
