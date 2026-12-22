@@ -24,6 +24,12 @@ Three other gaps:
    `dictionaryForKey:`, `boolForKey:` and `CFPreferencesCopyAppValue` all bypassed the hook.
 3. **Nothing was observable.** There was no way to tell "tweak not loaded" from "hook missed".
 
+## 1.2.7
+
+SF Symbol compatibility no longer replaces every missing symbol. Only `key.horizontal` and
+`dollarsign.arrow.circlepath` are mapped; any other missing name (including `list.clipboard` on the
+profile page) stays nil so WhatsApp's own fallback icon is used. The catch-all `creditcard` is gone.
+
 ## 1.2.3
 
 Fixes an occasional crash on iOS 15.1 (`EXC_CRASH` / `SIGABRT`, unrecognized selector) inside

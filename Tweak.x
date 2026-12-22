@@ -42,7 +42,7 @@
 #endif
 
 #ifndef WAB_TWEAK_VERSION
-#define WAB_TWEAK_VERSION "1.2.6"
+#define WAB_TWEAK_VERSION "1.2.7"
 #endif
 
 #ifndef WAB_VERSION
@@ -1539,11 +1539,12 @@ static void WABInstallWebViewHooks(void) {
 
 #pragma mark - WhatsApp + Muse SF Symbol compatibility
 
+// Only names WhatsApp has no fallback of its own for. Anything else stays nil
+// so the app's own fallback (e.g. list.clipboard on the profile page) runs.
 static NSString *WABFallbackSymbolName(NSString *name) {
-	if ([name isEqualToString:@"list.clipboard"]) return @"doc.on.clipboard";
 	if ([name isEqualToString:@"key.horizontal"]) return @"key.fill";
 	if ([name isEqualToString:@"dollarsign.arrow.circlepath"]) return @"dollarsign.circle";
-	return @"creditcard";
+	return nil;
 }
 
 %group SFCompat
@@ -1554,7 +1555,8 @@ static NSString *WABFallbackSymbolName(NSString *name) {
 	UIImage *image = %orig;
 	if (image || !name.length) return image;
 	NSString *fallbackName = WABFallbackSymbolName(name);
-	NSLog(@"[WABotox SFCompat] missing symbol %@; mapped name %@", name, fallbackName);
+	NSLog(@"[WABotox SFCompat] missing symbol %@; mapped name %@", name, fallbackName ?: @"(none, app fallback)");
+	if (!fallbackName) return image;
 	return %orig(fallbackName);
 }
 
@@ -1562,7 +1564,8 @@ static NSString *WABFallbackSymbolName(NSString *name) {
 	UIImage *image = %orig;
 	if (image || !name.length) return image;
 	NSString *fallbackName = WABFallbackSymbolName(name);
-	NSLog(@"[WABotox SFCompat] missing symbol %@; mapped name %@", name, fallbackName);
+	NSLog(@"[WABotox SFCompat] missing symbol %@; mapped name %@", name, fallbackName ?: @"(none, app fallback)");
+	if (!fallbackName) return image;
 	return %orig(fallbackName, configuration);
 }
 

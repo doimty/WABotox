@@ -121,7 +121,7 @@ static void MuseLog(BOOL alwaysWrite, NSString *format, ...) {
             }
         }
 
-        NSString *line = [NSString stringWithFormat:@"[MuseSFCompat v4] %@ %@",
+        NSString *line = [NSString stringWithFormat:@"[MuseSFCompat v5] %@ %@",
                           [[NSDate date] description], message ?: @""];
         MuseWriteFileLine(line);
         NSLog(@"%@", line);
@@ -129,10 +129,10 @@ static void MuseLog(BOOL alwaysWrite, NSString *format, ...) {
 }
 
 static NSString *MuseFallbackSymbolName(NSString *name) {
-    if ([name isEqualToString:@"list.clipboard"]) return @"doc.on.clipboard";
+    // list.clipboard is left nil on purpose: WhatsApp has its own fallback for it.
     if ([name isEqualToString:@"key.horizontal"]) return @"key.fill";
     if ([name isEqualToString:@"dollarsign.arrow.circlepath"]) return @"dollarsign.circle";
-    return @"creditcard";
+    return nil;
 }
 
 static void MuseLogImageCall(NSString *selectorName, NSString *name, UIImage *originalImage, BOOL fallbackUsed, NSString *mappedName) {
@@ -150,6 +150,7 @@ static UIImage *MuseSystemImageNamed(id self, SEL _cmd, NSString *name) {
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
     NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (!mappedName) fallbackUsed = NO;
     if (fallbackUsed) image = original(self, _cmd, mappedName);
     MuseLogImageCall(@"systemImageNamed:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
@@ -161,6 +162,7 @@ static UIImage *MuseSystemImageNamedWithConfiguration(id self, SEL _cmd, NSStrin
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
     NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (!mappedName) fallbackUsed = NO;
     if (fallbackUsed) image = original(self, _cmd, mappedName, configuration);
     MuseLogImageCall(@"systemImageNamed:withConfiguration:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
@@ -173,6 +175,7 @@ static UIImage *MuseSystemImageNamedCompatibleWithTraitCollection(id self, SEL _
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
     NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (!mappedName) fallbackUsed = NO;
     if (fallbackUsed) image = original(self, _cmd, mappedName, traits);
     MuseLogImageCall(@"systemImageNamed:compatibleWithTraitCollection:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
@@ -184,6 +187,7 @@ static UIImage *MuseSystemImageNamedVariableValueWithConfiguration(id self, SEL 
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
     NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (!mappedName) fallbackUsed = NO;
     if (fallbackUsed) image = original(self, _cmd, mappedName, variableValue, configuration);
     MuseLogImageCall(@"systemImageNamed:variableValue:withConfiguration:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
@@ -195,6 +199,7 @@ static UIImage *MuseSystemImageNamedWithConfigurationVariableValue(id self, SEL 
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
     NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (!mappedName) fallbackUsed = NO;
     if (fallbackUsed) image = original(self, _cmd, mappedName, configuration, variableValue);
     MuseLogImageCall(@"systemImageNamed:withConfiguration:variableValue:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
@@ -206,6 +211,7 @@ static UIImage *MusePrivateSystemImageNamed(id self, SEL _cmd, NSString *name) {
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
     NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (!mappedName) fallbackUsed = NO;
     if (fallbackUsed) image = original(self, _cmd, mappedName);
     MuseLogImageCall(@"_systemImageNamed:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
@@ -217,6 +223,7 @@ static UIImage *MusePrivateSystemImageNamedWithConfiguration(id self, SEL _cmd, 
     BOOL originalWasNil = image == nil;
     BOOL fallbackUsed = originalWasNil && name.length > 0;
     NSString *mappedName = fallbackUsed ? MuseFallbackSymbolName(name) : nil;
+    if (!mappedName) fallbackUsed = NO;
     if (fallbackUsed) image = original(self, _cmd, mappedName, configuration);
     MuseLogImageCall(@"_systemImageNamed:withConfiguration:", name, originalWasNil ? nil : image, fallbackUsed, mappedName);
     return image;
@@ -303,7 +310,7 @@ __attribute__((constructor))
 static void MuseSFCompatInit(void) {
     NSString *bundleIdentifier = [[NSBundle mainBundle] bundleIdentifier];
     NSProcessInfo *processInfo = [NSProcessInfo processInfo];
-    MuseLog(YES, @"MuseSFCompat v4 build=diagnostic-4");
+    MuseLog(YES, @"MuseSFCompat v5 build=diagnostic-5");
     MuseLog(YES, @"hostBundleID=%@ processName=%@ iOS=%@",
             bundleIdentifier ?: @"(null)",
             processInfo.processName ?: @"(null)",
